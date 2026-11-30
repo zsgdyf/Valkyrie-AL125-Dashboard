@@ -20,7 +20,7 @@ import time
 from .autostart import is_autostart_enabled, set_autostart
 from .config import AppConfig, DEFAULT_LOG_DIR
 from .hid_controller import DeviceState, MS9132Controller
-from .mythcool import heal_mythcool_on_wake
+from .mythcool import heal_mythcool_on_wake, open_mythcool
 
 logger = logging.getLogger(__name__)
 
@@ -83,10 +83,11 @@ DIB_RGB_COLORS = 0
 IDM_STATUS = 1001
 IDM_SCREEN_OFF = 1002
 IDM_SCREEN_ON = 1003
-IDM_TOGGLE_AUTOSTART = 1004
-IDM_OPEN_LOG_DIR = 1005
-IDM_REFRESH_DEVICE = 1006
-IDM_EXIT = 1007
+IDM_OPEN_MYTHCOOL = 1004
+IDM_TOGGLE_AUTOSTART = 1005
+IDM_OPEN_LOG_DIR = 1006
+IDM_REFRESH_DEVICE = 1007
+IDM_EXIT = 1008
 
 # ---- 64 位安全的 Win32 类型与结构体声明 ----
 LRESULT = ctypes.c_ssize_t
@@ -546,6 +547,7 @@ class TrayWatcherApp:
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, MF_STRING, IDM_SCREEN_OFF, "手动关闭屏幕")
             user32.AppendMenuW(hmenu, MF_STRING, IDM_SCREEN_ON, "手动开启屏幕")
+            user32.AppendMenuW(hmenu, MF_STRING, IDM_OPEN_MYTHCOOL, "打开 Myth.Cool")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
 
             auto_flags = MF_STRING | (MF_CHECKED if autostart_on else 0)
@@ -586,6 +588,13 @@ class TrayWatcherApp:
                 if not self._ctrl.screen_on(reason="托盘手动开屏"):
                     self.post_balloon("AL125 开屏失败", "未检测到设备或 HID 发送失败，请查看日志。", warning=True)
             self._run_async(_do_on, "tray-screen-on")
+
+        elif cmd_id == IDM_OPEN_MYTHCOOL:
+            def _do_open_mythcool() -> None:
+                res = open_mythcool(self._cfg)
+                if not res.ok:
+                    self.post_balloon("打开 Myth.Cool 失败", res.message, warning=True)
+            self._run_async(_do_open_mythcool, "tray-open-mythcool")
 
         elif cmd_id == IDM_TOGGLE_AUTOSTART:
             try:

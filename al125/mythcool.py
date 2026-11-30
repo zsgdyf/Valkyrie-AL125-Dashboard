@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import logging
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -230,6 +231,25 @@ def _find_mythcool_main_window(pids: set[int]) -> _WindowCandidate | None:
         return None
     candidates.sort(key=lambda item: item.score, reverse=True)
     return candidates[0]
+
+
+def open_mythcool(cfg: AppConfig) -> RestartResult:
+    """像双击桌面快捷方式一样直接打开 Myth.Cool（用于唤醒后快速恢复画面）。"""
+    exe_path = find_mythcool_executable(cfg)
+    if exe_path is None:
+        msg = "未找到 MythCool.exe 安装路径，请在 config.json 中手动配置 mythcool_path"
+        logger.warning(msg)
+        return RestartResult(ok=False, message=msg)
+
+    try:
+        os.startfile(str(exe_path))
+        msg = f"已请求打开 Myth.Cool ({exe_path.name})"
+        logger.info(msg)
+        return RestartResult(ok=True, message=msg)
+    except OSError as exc:
+        msg = f"打开 Myth.Cool 失败: {exc}"
+        logger.error(msg)
+        return RestartResult(ok=False, message=msg)
 
 
 def _launch_mythcool_signal(exe_path: Path, args: list[str], minimized: bool = False) -> None:
