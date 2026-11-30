@@ -198,7 +198,7 @@ def _find_mythcool_main_window(pids: set[int]) -> _WindowCandidate | None:
         score = 0
         if cls_lower == "chrome_widgetwin_1":
             score += 50
-        if "myth" in title.lower() or "valkyrie" in title.lower() or "瓦尔基里" in title:
+        if any(kw in title.lower() for kw in ("myth", "valkyrie", "瓦尔基里", "水冷定制监控")):
             score += 40
         elif title.strip():
             score += 15
@@ -249,95 +249,65 @@ def _launch_mythcool_signal(exe_path: Path, args: list[str], minimized: bool = F
 
 
 def poke_mythcool_window(cfg: AppConfig) -> RestartResult:
-    """普通权限温和自愈：唤起 Myth.Cool 主窗口触发重新刷帧，停留片刻后自动收回后台。
+    """普通权限温和自愈：直接唤起已运行的 Myth.Cool 主窗口触发刷帧，停留片刻后自动收回后台。
 
-    双保险机制：
-    1. 若当前已运行且可直接枚举到主界面窗口，优先直接 ShowWindow 唤出（零额外子进程开销）。
-    2. 若窗口已被隐藏销毁或未运行，通过普通权限再次拉起 MythCool.exe 触发其单实例唤醒机制。
-    3. 停留 mythcool_poke_hold_sec 秒供其完成设备重连与画面推送后，按原状态自动隐藏或最小化收回，
-       并尽可能把输入焦点归还给用户原本正在使用的窗口。
+    注意：
+    - 严禁在已找到主窗口时重复拉起 MythCool.exe（否则会触发 Myth.Cool 启动时的 UAC 提权弹窗，
+      且 UAC 确认后会晚于收回倒计时把窗口再次弹回桌面）。
+    - 纯 Win32 API（ShowWindow / RedrawWindow）操作普通权限主窗口，零 UAC 弹窗。
     """
-    exe_path = find_mythcool_executable(cfg)
     prev_fg = _user32.GetForegroundWindow()
-
     pids = get_mythcool_pids()
     win = _find_mythcool_main_window(pids)
-    was_visible = win.visible if win else False
-    was_iconic = win.iconic if win else False
-    launched_second_instance = False
 
-    if win is not None:
-        logger.info(
-            "找到 Myth.Cool 主窗口 (HWND=0x%X, class=%s, title=%r, visible=%s, iconic=%s)，正在唤起触发刷帧",
-            win.hwnd,
-            win.class_name,
-            win.title,
-            win.visible,
-            win.iconic,
-        )
-        # 若窗口最小化则恢复，否则先以不抢焦点方式显示；随后主动触发一次重绘
-        if win.iconic:
-            _user32.ShowWindow(win.hwnd, SW_RESTORE)
-        elif not win.visible:
-            _user32.ShowWindow(win.hwnd, SW_SHOWNORMAL)
+    if win is None:
+        if not pids:
+            msg = "当前未检测到 Myth.Cool 运行，跳过无感唤起刷帧（避免触发 UAC）"
         else:
-            _user32.ShowWindow(win.hwnd, SW_SHOW)
-        _user32.RedrawWindow(win.hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
+            msg = "Myth.Cool 正在运行但未找到可唤起的主界面窗口，请手动打开一次 Myth.Cool"
+        logger.warning(msg)
+        return RestartResult(ok=False, message=msg)
+
+    was_visible = win.visible
+    was_iconic = win.iconic
+
+    logger.info(
+        "找到 Myth.Cool 主窗口 (HWND=0x%X, PID=%d, class=%s, title=%r, visible=%s, iconic=%s)，正在唤起触发刷帧",
+        win.hwnd,
+        win.pid,
+        win.class_name,
+        win.title,
+        win.visible,
+        win.iconic,
+    )
+
+    if win.iconic:
+        _user32.ShowWindow(win.hwnd, SW_RESTORE)
+    elif not win.visible:
+        _user32.ShowWindow(win.hwnd, SW_SHOWNORMAL)
     else:
-        if exe_path is None:
-            msg = "未找到运行中的 Myth.Cool 主窗口，也未定位到 MythCool.exe 路径"
-            logger.warning(msg)
-            return RestartResult(ok=False, message=msg)
+        _user32.ShowWindow(win.hwnd, SW_SHOW)
 
-        logger.info("未直接枚举到 Myth.Cool 主窗口，通过拉起 %s 触发单实例唤醒刷帧", exe_path.name)
-        try:
-            _launch_mythcool_signal(exe_path, cfg.mythcool_args, minimized=False)
-            launched_second_instance = True
-        except OSError as exc:
-            if getattr(exc, "winerror", None) == 740:
-                msg = "Myth.Cool 要求管理员权限启动，当前普通权限无法拉起"
-                logger.warning(msg)
-                return RestartResult(ok=False, message=msg, needs_elevation=True)
-            msg = f"拉起 Myth.Cool 失败: {exc}"
-            logger.error(msg)
-            return RestartResult(ok=False, message=msg)
-
-        # 等待单实例回调唤出窗口（最多等 3 秒）
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            time.sleep(0.3)
-            pids = get_mythcool_pids()
-            win = _find_mythcool_main_window(pids)
-            if win is not None and win.visible:
-                logger.info("单实例唤醒成功，已捕获主窗口 HWND=0x%X", win.hwnd)
-                break
-
-    # 额外补偿：如果直接 ShowWindow 了原本隐藏的 Electron 窗口，同时也可通过单实例信号保证前端收到激活事件
-    if win is not None and not was_visible and not launched_second_instance and exe_path is not None:
-        try:
-            _launch_mythcool_signal(exe_path, cfg.mythcool_args, minimized=False)
-            launched_second_instance = True
-            logger.debug("已补充发送 Myth.Cool 单实例唤醒信号以确保前端触发重连刷帧")
-        except Exception as exc:
-            logger.debug("补充发送单实例唤醒信号失败（不影响已唤起窗口）: %s", exc)
+    _user32.RedrawWindow(win.hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
 
     hold_sec = max(0.5, float(cfg.mythcool_poke_hold_sec))
-    logger.info("保持 Myth.Cool 窗口就绪 %.1f 秒以完成刷帧...", hold_sec)
+    logger.info("保持 Myth.Cool 窗口就绪 %.1f 秒以完成刷帧（visible=%s）...", hold_sec, bool(_user32.IsWindowVisible(win.hwnd)))
     time.sleep(hold_sec)
 
-    # 若之前未捕获到句柄，收回前再扫一次
-    if win is None or not _user32.IsWindow(win.hwnd):
-        win = _find_mythcool_main_window(get_mythcool_pids())
-
     # 仅在原本窗口不是正常前台可见状态时自动收回，避免打断用户自己手动打开的操作
-    if win is not None and _user32.IsWindow(win.hwnd):
+    if _user32.IsWindow(win.hwnd):
         if not was_visible or was_iconic:
             if cfg.mythcool_hide_mode == "minimize" or (was_visible and was_iconic):
                 _user32.ShowWindow(win.hwnd, SW_MINIMIZE)
                 logger.info("已将 Myth.Cool 窗口自动最小化收回 (HWND=0x%X)", win.hwnd)
             else:
                 _user32.ShowWindow(win.hwnd, SW_HIDE)
-                logger.info("已将 Myth.Cool 窗口自动隐藏回后台 (HWND=0x%X)", win.hwnd)
+                still_vis = bool(_user32.IsWindowVisible(win.hwnd))
+                if still_vis:
+                    _user32.ShowWindow(win.hwnd, SW_MINIMIZE)
+                    logger.info("SW_HIDE 后窗口仍可见，已降级为最小化收回 (HWND=0x%X)", win.hwnd)
+                else:
+                    logger.info("已将 Myth.Cool 窗口自动隐藏回后台 (HWND=0x%X)", win.hwnd)
 
         # 尽量归还原本的前台焦点窗口
         if prev_fg and prev_fg != win.hwnd and _user32.IsWindow(prev_fg) and _user32.IsWindowVisible(prev_fg):
