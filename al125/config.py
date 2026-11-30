@@ -1,0 +1,157 @@
+"""配置管理与日志轮转初始化模块。"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+# 项目根目录（即 al125_auto_sleep.pyw 所在目录）
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
+DEFAULT_LOG_DIR = PROJECT_ROOT / "logs"
+DEFAULT_LOG_FILE = DEFAULT_LOG_DIR / "al125_sleep.log"
+
+
+@dataclass
+class AppConfig:
+    """应用持久化配置项。"""
+
+    # MS9132 USB 设备标识
+    vid: int = 0x345F
+    pid: int = 0x9132
+
+    # 唤醒后重试等待间隔序列（秒），用于等待 USB 重新枚举完成
+    wake_retry_delays: list[float] = field(default_factory=lambda: [1.5, 2.0, 3.0, 5.0])
+    # 唤醒事件去重冷却时间（秒），防止 PBT_APMRESUMEAUTOMATIC 与 PBT_APMRESUMESUSPEND 重复触发
+    wake_debounce_sec: float = 5.0
+    # 单条 HID 指令之间的间隔（秒）
+    cmd_interval_sec: float = 0.05
+    # 单次 HID 操作异常时的立即重试次数
+    hid_retry_count: int = 2
+
+    # 是否在 S3 唤醒并恢复屏幕后自动重启 Myth.Cool（解决偶发断联卡死）
+    restart_mythcool_on_wake: bool = False
+    # 屏幕恢复指令成功后再等待多少秒重启 Myth.Cool
+    mythcool_restart_delay_sec: float = 2.0
+    # Myth.Cool 可执行文件路径，留空时自动探测常见安装目录
+    mythcool_path: str = ""
+    # 启动 Myth.Cool 时附带的命令行参数列表
+    mythcool_args: list[str] = field(default_factory=list)
+    # 启动时是否隐藏/最小化 Myth.Cool 窗口（仅作用于新拉起进程）
+    mythcool_launch_minimized: bool = True
+
+    # 可选高级配置：暗室排查确认有效后，可在此追加 MS9132 B6 GPIO 寄存器写入列表
+    # 格式示例：[{"addr": "0xFB07", "value": "0x00"}]
+    gpio_off_writes: list[dict[str, str]] = field(default_factory=list)
+    gpio_on_writes: list[dict[str, str]] = field(default_factory=list)
+
+    # 日志轮转配置
+    log_level: str = "INFO"
+    log_max_bytes: int = 1024 * 1024  # 单文件 1 MB
+    log_backup_count: int = 3         # 最多保留 3 个历史归档
+
+    # 托盘通知偏好
+    show_tray_notifications: bool = True
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
+        """从字典构建配置对象，自动忽略未知字段并容错处理类型。"""
+        defaults = asdict(cls())
+        merged: dict[str, Any] = {}
+        for key, default_val in defaults.items():
+            val = data.get(key, default_val)
+            if isinstance(default_val, bool):
+                merged[key] = bool(val)
+            elif isinstance(default_val, int):
+                try:
+                    merged[key] = int(val, 0) if isinstance(val, str) else int(val)
+                except (ValueError, TypeError):
+                    merged[key] = default_val
+            elif isinstance(default_val, float):
+                try:
+                    merged[key] = float(val)
+                except (ValueError, TypeError):
+                    merged[key] = default_val
+            elif isinstance(default_val, list):
+                merged[key] = val if isinstance(val, list) else list(default_val)
+            elif isinstance(default_val, str):
+                merged[key] = str(val) if val is not None else default_val
+            else:
+                merged[key] = val
+        return cls(**merged)
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为可序列化的字典。"""
+        return asdict(self)
+
+
+def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
+    """加载配置文件；若不存在则自动写入默认配置。"""
+    if not config_path.exists():
+        cfg = AppConfig()
+        save_config(cfg, config_path)
+        return cfg
+
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("配置文件根节点必须是 JSON 对象")
+        return AppConfig.from_dict(raw)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("读取配置失败，已回退默认配置: %s", exc)
+        return AppConfig()
+
+
+def save_config(cfg: AppConfig, config_path: Path = DEFAULT_CONFIG_PATH) -> None:
+    """持久化保存配置文件（原子替换避免中途损坏）。"""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = config_path.with_suffix(".json.tmp")
+    content = json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2) + "\n"
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(config_path)
+
+
+def setup_logging(
+    cfg: AppConfig,
+    log_file: Path = DEFAULT_LOG_FILE,
+    console: bool = False,
+) -> logging.Logger:
+    """初始化带大小轮转的全局日志系统。"""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    level = getattr(logging, cfg.log_level.upper(), logging.INFO)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+
+    # 避免重复添加 Handler
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+    formatter = logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    file_handler = RotatingFileHandler(
+        filename=str(log_file),
+        maxBytes=max(64 * 1024, cfg.log_max_bytes),
+        backupCount=max(1, cfg.log_backup_count),
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    root_logger.addHandler(file_handler)
+
+    if console:
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        root_logger.addHandler(stream_handler)
+
+    return logging.getLogger("al125")
