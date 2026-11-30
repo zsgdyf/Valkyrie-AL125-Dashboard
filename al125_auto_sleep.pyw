@@ -8,6 +8,7 @@
   --status               显示设备在线状态、Myth.Cool 状态与配置摘要
   --off                  立即执行一次关屏并退出
   --on                   立即执行一次开屏并退出
+  --poke-mythcool        普通权限唤起 Myth.Cool 窗口触发刷帧后自动收回
   --restart-mythcool     手动触发一次 Myth.Cool 重启并退出
   --install-autostart    写入当前用户注册表开机自启项
   --uninstall-autostart  移除当前用户注册表开机自启项
@@ -23,7 +24,12 @@ from al125 import __version__
 from al125.autostart import disable_autostart, enable_autostart, is_autostart_enabled
 from al125.config import DEFAULT_CONFIG_PATH, DEFAULT_LOG_FILE, load_config, setup_logging
 from al125.hid_controller import MS9132Controller
-from al125.mythcool import find_mythcool_executable, is_mythcool_running, restart_mythcool
+from al125.mythcool import (
+    find_mythcool_executable,
+    is_mythcool_running,
+    poke_mythcool_window,
+    restart_mythcool,
+)
 from al125.win32_tray import SingleInstanceMutex, TrayWatcherApp
 
 
@@ -38,6 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     group.add_argument("--status", action="store_true", help="查看设备、Myth.Cool 与自启状态")
     group.add_argument("--off", action="store_true", help="立即执行一次关屏并退出")
     group.add_argument("--on", action="store_true", help="立即执行一次开屏并退出")
+    group.add_argument("--poke-mythcool", action="store_true", help="普通权限唤起 Myth.Cool 窗口触发刷帧后自动收回")
     group.add_argument("--restart-mythcool", action="store_true", help="立即尝试重启 Myth.Cool")
     group.add_argument("--install-autostart", action="store_true", help="启用当前用户开机自启")
     group.add_argument("--uninstall-autostart", action="store_true", help="禁用当前用户开机自启")
@@ -52,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         args.status,
         args.off,
         args.on,
+        args.poke_mythcool,
         args.restart_mythcool,
         args.install_autostart,
         args.uninstall_autostart,
@@ -77,9 +85,14 @@ def main(argv: list[str] | None = None) -> int:
         if st.connected:
             print(f"设备名称：{st.product_name or 'MS9132'} (SN: {st.serial_number or '未知'})")
             print(f"设备路径：{st.device_path}")
+        wake_mode_map = {
+            "poke": "自动唤起窗口刷帧 (poke)",
+            "restart": "重启进程 (restart)",
+            "none": "关闭 (none)",
+        }
         print(f"Myth.Cool 运行中：{'是' if is_mythcool_running() else '否'}")
         print(f"Myth.Cool 路径：{myth_path or '未自动找到'}")
-        print(f"唤醒自动重启 Myth.Cool：{'开启' if cfg.restart_mythcool_on_wake else '关闭'}")
+        print(f"唤醒后 Myth.Cool 自愈：{wake_mode_map.get(cfg.mythcool_wake_action, cfg.mythcool_wake_action)}")
         print(f"开机自动启动（当前用户）：{'开启' if is_autostart_enabled() else '关闭'}")
         print(f"配置文件：{DEFAULT_CONFIG_PATH}")
         print(f"日志文件：{DEFAULT_LOG_FILE}")
@@ -94,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         ok = controller.screen_on(reason="命令行手动开屏")
         print("开屏指令发送成功。" if ok else "开屏指令发送失败，请查看日志。")
         return 0 if ok else 1
+
+    if args.poke_mythcool:
+        res = poke_mythcool_window(cfg)
+        print(res.message)
+        return 0 if res.ok else 1
 
     if args.restart_mythcool:
         res = restart_mythcool(cfg)

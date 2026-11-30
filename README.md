@@ -21,7 +21,7 @@
 - **轻量系统托盘交互**：
   - 状态可视化图标：**绿色**（在线亮屏）、**深灰红灯**（已熄屏）、**天蓝**（在线待机）、**橙黄**（设备离线）。
   - **左键双击**：快捷一键切换开/关屏。
-  - **右键菜单**：查看实时状态、手动开/关屏、切换「唤醒后自动重启 Myth.Cool」、切换「开机自动启动（当前用户）」、立即重启 Myth.Cool、重新检测设备、打开日志目录、退出。
+  - **右键菜单**：查看实时状态、手动开/关屏、切换「唤醒后自动唤起 Myth.Cool 刷帧」（默认开启）、切换「唤醒后重启 Myth.Cool（强力模式）」、切换「开机自动启动（当前用户）」、立即唤起/重启 Myth.Cool、重新检测设备、打开日志目录、退出。
 - **工程化防护**：
   - Win32 命名互斥锁（`Local\Valkyrie_AL125_AutoSleep_Mutex`）防止重复启动。
   - 日志按单文件 `1 MB` 自动轮转（`logs/al125_sleep.log`，保留 3 份归档）。
@@ -74,15 +74,17 @@ powershell -ExecutionPolicy Bypass -File .\uninstall_autostart.ps1
 python .\al125_auto_sleep.pyw --status               # 查看设备、Myth.Cool、自启状态
 python .\al125_auto_sleep.pyw --off                  # 手动立即关屏
 python .\al125_auto_sleep.pyw --on                   # 手动立即开屏
+python .\al125_auto_sleep.pyw --poke-mythcool        # 普通权限唤起 Myth.Cool 触发刷帧后自动收回
 python .\al125_auto_sleep.pyw --restart-mythcool     # 手动测试重启 Myth.Cool
 python .\al125_auto_sleep.pyw --install-autostart    # 写入当前用户开机自启
 python .\al125_auto_sleep.pyw --uninstall-autostart  # 移除当前用户开机自启
 ```
 
-## 关于 `Myth.Cool` 唤醒自动重启的权限说明
+## 关于 `Myth.Cool` 唤醒自动刷帧与重启说明
 
-- 托盘菜单中的「唤醒后自动重启 Myth.Cool」默认关闭，可按需勾选（持久化保存在 `config.json`）。
-- 若你本机的 `MythCool.exe` 是以**管理员权限**运行的，普通用户权限下的本工具在尝试结束 `MythCool.exe` 时会被 Windows 拒绝访问；此时程序会在日志中记录原因并弹出托盘提示，不会影响正常的开关屏功能。
+- **默认开启普通权限温和自愈（`mythcool_wake_action = "poke"`）**：针对 S3 唤醒后屏幕停在瓦尔基里默认 Logo、需手动打开 `Myth.Cool` 才恢复画面的现象，本工具会在唤醒延迟后（默认 `2.5` 秒）以普通用户权限自动唤起 `Myth.Cool` 主窗口触发刷帧，停留 `2.5` 秒后再自动隐藏/最小化收回并归还前台焦点（不杀进程、无 UAC 弹窗）。
+- **强力重启模式（`mythcool_wake_action = "restart"`）**：如果极端情况下唤起窗口仍无法恢复画面，可在托盘菜单切换为「唤醒后重启 Myth.Cool（强力模式）」，或通过「立即唤起 / 立即重启」手动触发。
+- 实测 `MythCool.exe` 清单权限为 `asInvoker`，普通用户权限即可直接唤起或重启；如在特殊提权环境下遇到权限拒绝，程序会通过日志与托盘气泡给出提示。
 
 ## 暗室复测残余背光排查（B5/B6 GPIO 寄存器）
 

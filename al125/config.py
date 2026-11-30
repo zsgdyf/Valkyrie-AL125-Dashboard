@@ -33,15 +33,24 @@ class AppConfig:
     # 单次 HID 操作异常时的立即重试次数
     hid_retry_count: int = 2
 
-    # 是否在 S3 唤醒并恢复屏幕后自动重启 Myth.Cool（解决偶发断联卡死）
+    # S3 唤醒后对 Myth.Cool 的自愈模式：
+    # "poke"    = 普通权限下自动唤起 Myth.Cool 窗口触发刷帧后自动收回（推荐默认，不杀进程）
+    # "restart" = 唤醒后完整重启 Myth.Cool（强力模式）
+    # "none"    = 唤醒后不对 Myth.Cool 执行操作
+    mythcool_wake_action: str = "poke"
+    # 兼容旧版布尔开关（若配置中未显式指定 mythcool_wake_action 且本项为 True，将映射为 "restart"）
     restart_mythcool_on_wake: bool = False
-    # 屏幕恢复指令成功后再等待多少秒重启 Myth.Cool
-    mythcool_restart_delay_sec: float = 2.0
+    # 屏幕恢复指令成功后再等待多少秒触发 Myth.Cool 唤起/重启
+    mythcool_restart_delay_sec: float = 2.5
+    # 唤起 Myth.Cool 窗口后停留多少秒供其重连并推帧，随后自动收回
+    mythcool_poke_hold_sec: float = 2.5
+    # 刷帧完成后自动收回窗口的方式："hide"（原不可见则隐藏，原最小化则最小化）或 "minimize"（统一最小化）
+    mythcool_hide_mode: str = "hide"
     # Myth.Cool 可执行文件路径，留空时自动探测常见安装目录
     mythcool_path: str = ""
     # 启动 Myth.Cool 时附带的命令行参数列表
     mythcool_args: list[str] = field(default_factory=list)
-    # 启动时是否隐藏/最小化 Myth.Cool 窗口（仅作用于新拉起进程）
+    # 启动时是否隐藏/最小化 Myth.Cool 窗口（仅作用于 restart 模式新拉起进程）
     mythcool_launch_minimized: bool = True
 
     # 可选高级配置：暗室排查确认有效后，可在此追加 MS9132 B6 GPIO 寄存器写入列表
@@ -82,7 +91,16 @@ class AppConfig:
                 merged[key] = str(val) if val is not None else default_val
             else:
                 merged[key] = val
-        return cls(**merged)
+        cfg = cls(**merged)
+        # 兼容旧配置：仅当旧版显式开启 restart_mythcool_on_wake 且未设置新版字段时，沿用 restart
+        if "mythcool_wake_action" not in data and cfg.restart_mythcool_on_wake:
+            cfg.mythcool_wake_action = "restart"
+        if cfg.mythcool_wake_action not in ("poke", "restart", "none"):
+            cfg.mythcool_wake_action = "poke"
+        if cfg.mythcool_hide_mode not in ("hide", "minimize"):
+            cfg.mythcool_hide_mode = "hide"
+        cfg.restart_mythcool_on_wake = (cfg.mythcool_wake_action == "restart")
+        return cfg
 
     def to_dict(self) -> dict[str, Any]:
         """导出为可序列化的字典。"""
