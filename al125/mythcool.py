@@ -290,8 +290,17 @@ def poke_mythcool_window(cfg: AppConfig) -> RestartResult:
 
     _user32.RedrawWindow(win.hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
 
+    now_visible = bool(_user32.IsWindowVisible(win.hwnd))
+    if not now_visible:
+        msg = (
+            f"未能唤起 Myth.Cool 主窗口 (PID={win.pid})：目标进程为管理员权限，"
+            "当前普通权限被 Windows UIPI 拦截；如需无 UAC 弹窗自动唤起刷帧，请以最高权限计划任务运行本工具"
+        )
+        logger.warning(msg)
+        return RestartResult(ok=False, message=msg, needs_elevation=True)
+
     hold_sec = max(0.5, float(cfg.mythcool_poke_hold_sec))
-    logger.info("保持 Myth.Cool 窗口就绪 %.1f 秒以完成刷帧（visible=%s）...", hold_sec, bool(_user32.IsWindowVisible(win.hwnd)))
+    logger.info("保持 Myth.Cool 窗口就绪 %.1f 秒以完成刷帧（visible=%s）...", hold_sec, now_visible)
     time.sleep(hold_sec)
 
     # 仅在原本窗口不是正常前台可见状态时自动收回，避免打断用户自己手动打开的操作
