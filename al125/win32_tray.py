@@ -18,9 +18,9 @@ import threading
 import time
 
 from .autostart import is_autostart_enabled, set_autostart
-from .config import AppConfig, DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, save_config
+from .config import AppConfig, DEFAULT_LOG_DIR
 from .hid_controller import DeviceState, MS9132Controller
-from .mythcool import heal_mythcool_on_wake, poke_mythcool_window, restart_mythcool
+from .mythcool import heal_mythcool_on_wake
 
 logger = logging.getLogger(__name__)
 
@@ -83,14 +83,10 @@ DIB_RGB_COLORS = 0
 IDM_STATUS = 1001
 IDM_SCREEN_OFF = 1002
 IDM_SCREEN_ON = 1003
-IDM_TOGGLE_POKE_MYTHCOOL = 1004
-IDM_TOGGLE_RESTART_MYTHCOOL = 1005
-IDM_TOGGLE_AUTOSTART = 1006
-IDM_POKE_MYTHCOOL_NOW = 1007
-IDM_RESTART_MYTHCOOL_NOW = 1008
-IDM_OPEN_LOG_DIR = 1009
-IDM_REFRESH_DEVICE = 1010
-IDM_EXIT = 1011
+IDM_TOGGLE_AUTOSTART = 1004
+IDM_OPEN_LOG_DIR = 1005
+IDM_REFRESH_DEVICE = 1006
+IDM_EXIT = 1007
 
 # ---- 64 位安全的 Win32 类型与结构体声明 ----
 LRESULT = ctypes.c_ssize_t
@@ -552,18 +548,8 @@ class TrayWatcherApp:
             user32.AppendMenuW(hmenu, MF_STRING, IDM_SCREEN_ON, "手动开启屏幕")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
 
-            poke_flags = MF_STRING | (MF_CHECKED if self._cfg.mythcool_wake_action == "poke" else 0)
-            user32.AppendMenuW(hmenu, poke_flags, IDM_TOGGLE_POKE_MYTHCOOL, "唤醒后自动唤起 Myth.Cool 刷帧")
-
-            restart_flags = MF_STRING | (MF_CHECKED if self._cfg.mythcool_wake_action == "restart" else 0)
-            user32.AppendMenuW(hmenu, restart_flags, IDM_TOGGLE_RESTART_MYTHCOOL, "唤醒后重启 Myth.Cool（强力模式）")
-
             auto_flags = MF_STRING | (MF_CHECKED if autostart_on else 0)
             user32.AppendMenuW(hmenu, auto_flags, IDM_TOGGLE_AUTOSTART, "开机自动启动（当前用户）")
-
-            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
-            user32.AppendMenuW(hmenu, MF_STRING, IDM_POKE_MYTHCOOL_NOW, "立即唤起 Myth.Cool 刷帧")
-            user32.AppendMenuW(hmenu, MF_STRING, IDM_RESTART_MYTHCOOL_NOW, "立即重启 Myth.Cool")
             user32.AppendMenuW(hmenu, MF_STRING, IDM_REFRESH_DEVICE, "重新检测设备")
             user32.AppendMenuW(hmenu, MF_STRING, IDM_OPEN_LOG_DIR, "打开日志目录")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -601,24 +587,6 @@ class TrayWatcherApp:
                     self.post_balloon("AL125 开屏失败", "未检测到设备或 HID 发送失败，请查看日志。", warning=True)
             self._run_async(_do_on, "tray-screen-on")
 
-        elif cmd_id == IDM_TOGGLE_POKE_MYTHCOOL:
-            new_action = "none" if self._cfg.mythcool_wake_action == "poke" else "poke"
-            self._cfg.mythcool_wake_action = new_action
-            self._cfg.restart_mythcool_on_wake = False
-            save_config(self._cfg, DEFAULT_CONFIG_PATH)
-            status_text = "已开启（唤醒自动唤起刷帧）" if new_action == "poke" else "已关闭"
-            logger.info("托盘切换唤醒后 Myth.Cool 自愈模式 -> %s", new_action)
-            self.post_balloon("配置已更新", f"唤醒后自动唤起 Myth.Cool 刷帧：{status_text}")
-
-        elif cmd_id == IDM_TOGGLE_RESTART_MYTHCOOL:
-            new_action = "none" if self._cfg.mythcool_wake_action == "restart" else "restart"
-            self._cfg.mythcool_wake_action = new_action
-            self._cfg.restart_mythcool_on_wake = (new_action == "restart")
-            save_config(self._cfg, DEFAULT_CONFIG_PATH)
-            status_text = "已开启（唤醒重启进程）" if new_action == "restart" else "已关闭"
-            logger.info("托盘切换唤醒后 Myth.Cool 自愈模式 -> %s", new_action)
-            self.post_balloon("配置已更新", f"唤醒后重启 Myth.Cool（强力模式）：{status_text}")
-
         elif cmd_id == IDM_TOGGLE_AUTOSTART:
             try:
                 new_state = set_autostart(not is_autostart_enabled())
@@ -627,18 +595,6 @@ class TrayWatcherApp:
             except Exception as exc:
                 logger.error("切换开机自启失败: %s", exc)
                 self.post_balloon("开机自启设置失败", str(exc), warning=True)
-
-        elif cmd_id == IDM_POKE_MYTHCOOL_NOW:
-            def _do_poke() -> None:
-                res = poke_mythcool_window(self._cfg)
-                self.post_balloon("唤起 Myth.Cool 刷帧", res.message, warning=not res.ok)
-            self._run_async(_do_poke, "tray-poke-mythcool")
-
-        elif cmd_id == IDM_RESTART_MYTHCOOL_NOW:
-            def _do_restart() -> None:
-                res = restart_mythcool(self._cfg)
-                self.post_balloon("重启 Myth.Cool", res.message, warning=not res.ok)
-            self._run_async(_do_restart, "tray-restart-mythcool")
 
         elif cmd_id == IDM_REFRESH_DEVICE:
             def _do_probe() -> None:

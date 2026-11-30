@@ -34,10 +34,10 @@ class AppConfig:
     hid_retry_count: int = 2
 
     # S3 唤醒后对 Myth.Cool 的自愈模式：
-    # "poke"    = 普通权限下自动唤起 Myth.Cool 窗口触发刷帧后自动收回（推荐默认，不杀进程）
-    # "restart" = 唤醒后完整重启 Myth.Cool（强力模式）
-    # "none"    = 唤醒后不对 Myth.Cool 执行操作
-    mythcool_wake_action: str = "poke"
+    # "none"    = 关闭（默认，避免普通权限下因 Myth.Cool 主进程提权触发 Windows UIPI 拦截提示）
+    # "poke"    = 唤起 Myth.Cool 窗口触发刷帧后自动收回（需与 Myth.Cool 同为管理员权限时生效）
+    # "restart" = 唤醒后完整重启 Myth.Cool（需与 Myth.Cool 同为管理员权限时生效）
+    mythcool_wake_action: str = "none"
     # 兼容旧版布尔开关（若配置中未显式指定 mythcool_wake_action 且本项为 True，将映射为 "restart"）
     restart_mythcool_on_wake: bool = False
     # 屏幕恢复指令成功后再等待多少秒触发 Myth.Cool 唤起/重启
@@ -96,7 +96,7 @@ class AppConfig:
         if "mythcool_wake_action" not in data and cfg.restart_mythcool_on_wake:
             cfg.mythcool_wake_action = "restart"
         if cfg.mythcool_wake_action not in ("poke", "restart", "none"):
-            cfg.mythcool_wake_action = "poke"
+            cfg.mythcool_wake_action = "none"
         if cfg.mythcool_hide_mode not in ("hide", "minimize"):
             cfg.mythcool_hide_mode = "hide"
         cfg.restart_mythcool_on_wake = (cfg.mythcool_wake_action == "restart")
