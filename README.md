@@ -53,7 +53,7 @@
 ## 目录结构
 
 ```text
-Valkyrie_AL125_CloseScreen/
+Valkyrie-AL125-LCD/
 ├── .github/workflows/release.yml # GitHub Actions 推送 v* 标签自动打包并发布 Release
 ├── AGENTS.md                     # 面向 AI 编程助手的仓库架构与硬件防死机红线规范
 ├── al125_auto_sleep.pyw          # 主入口（后台托盘常驻 + 命令行调试工具）
@@ -89,7 +89,7 @@ Valkyrie_AL125_CloseScreen/
 
 ### 方式 A（推荐，免 Python）：直接下载绿色便携版
 
-前往本仓库 **[GitHub Releases](https://github.com/zsgdyf/Valkyrie_AL125_CloseScreen/releases)** 下载最新版 `Valkyrie_AL125_Dashboard_v*_win64.zip` 并解压到任意目录：
+前往本仓库 **[GitHub Releases](https://github.com/zsgdyf/Valkyrie-AL125-LCD/releases)** 下载最新版 `Valkyrie_AL125_Dashboard_v*_win64.zip` 并解压到任意目录：
 1. 完全退出官方 `Myth.Cool`（并取消其开机自启）。
 2. （推荐）双击 `2_一键安装PawnIO温度驱动(可选).bat` 安装微软签名的开源驱动，用于免第三方软件直读 Intel/AMD CPU 真实温度。
 3. 双击 `1_一键配置开机自启(推荐).bat` 确认一次 UAC，即刻点亮 240×240 监控仪表盘并启用开机零弹窗自启（若仅临时试用可直接双击 `AL125_Dashboard.exe`）。
