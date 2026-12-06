@@ -1,35 +1,46 @@
-"""瓦尔基里 AL125 散热器屏幕自动休眠与系统托盘主入口。
+"""瓦尔基里 AL125 独立 240x240 监控仪表盘与自动休眠系统托盘主入口。
 
 默认无参数运行时：
-  启动后台常驻服务（单实例互斥锁 + 顶层隐藏窗口电源监听 + 系统托盘图标），
-  推荐通过 pythonw.exe 静默运行或开机自启。
+  启动后台常驻服务（单实例互斥锁 + 独立 240x240 仪表盘推流 + 顶层隐藏窗口电源监听 + 系统托盘图标），
+  完全无需安装或运行官方 Myth.Cool，推荐通过 pythonw.exe 静默运行或开机自启。
 
 命令行辅助参数（适合调试与脚本调用）：
-  --status               显示设备在线状态、Myth.Cool 状态与配置摘要
-  --off                  立即执行一次关屏并退出
-  --on                   立即执行一次开屏并退出
-  --poke-mythcool        普通权限唤起 Myth.Cool 窗口触发刷帧后自动收回
-  --restart-mythcool     手动触发一次 Myth.Cool 重启并退出
-  --install-autostart    写入当前用户注册表开机自启项
-  --uninstall-autostart  移除当前用户注册表开机自启项
+  --status                     显示设备在线状态、传感器状态与配置摘要
+  --sensors                    打印一次实时 CPU/GPU 传感器读数与来源
+  --preview [PNG路径]          按当前实时传感器渲染一张 240x240 预览图并保存
+  --dashboard-test [秒数]      前台实机推流测试 N 秒（默认 15 秒，Ctrl+C 可提前停止）
+  --off                        立即执行一次关屏并退出
+  --on                         立即执行一次开屏并退出
+  --install-autostart          写入当前用户注册表开机自启项
+  --uninstall-autostart        移除当前用户注册表开机自启项
 """
 
 from __future__ import annotations
 
 import argparse
-import logging
-import sys
+from pathlib import Path
+import time
 
 from al125 import __version__
 from al125.autostart import disable_autostart, enable_autostart, is_autostart_enabled
-from al125.config import DEFAULT_CONFIG_PATH, DEFAULT_LOG_FILE, load_config, setup_logging
+from al125.config import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_LOG_FILE,
+    load_config,
+    save_config,
+    setup_logging,
+)
+from al125.dashboard import ValkyrieDashboardRenderer
 from al125.hid_controller import MS9132Controller
+from al125.ms9132_display import MS9132Display
 from al125.mythcool import (
     find_mythcool_executable,
     is_mythcool_running,
     poke_mythcool_window,
     restart_mythcool,
 )
+from al125.sensors import DEFAULT_LHM_HELPER, SystemSensors
+from al125.streamer import DashboardStreamer
 from al125.win32_tray import SingleInstanceMutex, TrayWatcherApp
 
 
@@ -37,15 +48,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """解析命令行参数。"""
     parser = argparse.ArgumentParser(
         prog="al125_auto_sleep.pyw",
-        description="瓦尔基里 AL125 (MS9132) Windows S3 睡眠自动熄屏与托盘工具",
+        description="瓦尔基里 AL125 (MS9132) 独立 240x240 硬件监控仪表盘与自动熄屏工具",
     )
-    parser.add_argument("--version", action="version", version=f"al125_auto_sleep {__version__}")
+    parser.add_argument("--version", action="version", version=f"al125_dashboard {__version__}")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--status", action="store_true", help="查看设备、Myth.Cool 与自启状态")
+    group.add_argument("--status", action="store_true", help="查看设备、传感器与自启状态")
+    group.add_argument("--sensors", action="store_true", help="打印一次实时 CPU/GPU 传感器读数与来源")
+    group.add_argument(
+        "--preview",
+        nargs="?",
+        const="al125_preview.png",
+        metavar="PNG_PATH",
+        help="渲染当前仪表盘并保存为 PNG 预览图（默认 al125_preview.png）",
+    )
+    group.add_argument(
+        "--dashboard-test",
+        nargs="?",
+        const=15.0,
+        type=float,
+        metavar="SECONDS",
+        help="前台实机推流测试指定秒数（默认 15 秒）",
+    )
     group.add_argument("--off", action="store_true", help="立即执行一次关屏并退出")
     group.add_argument("--on", action="store_true", help="立即执行一次开屏并退出")
-    group.add_argument("--poke-mythcool", action="store_true", help="普通权限唤起 Myth.Cool 窗口触发刷帧后自动收回")
-    group.add_argument("--restart-mythcool", action="store_true", help="立即尝试重启 Myth.Cool")
+    group.add_argument("--poke-mythcool", action="store_true", help="兼容旧命令：唤起 Myth.Cool 窗口触发刷帧")
+    group.add_argument("--restart-mythcool", action="store_true", help="兼容旧命令：重启 Myth.Cool")
     group.add_argument("--install-autostart", action="store_true", help="启用当前用户开机自启")
     group.add_argument("--uninstall-autostart", action="store_true", help="禁用当前用户开机自启")
     return parser.parse_args(argv)
@@ -57,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
 
     is_cli_mode = any([
         args.status,
+        args.sensors,
+        args.preview is not None,
+        args.dashboard_test is not None,
         args.off,
         args.on,
         args.poke_mythcool,
@@ -77,6 +107,89 @@ def main(argv: list[str] | None = None) -> int:
         print("已移除当前用户开机自启。" if removed else "当前未启用开机自启，无需移除。")
         return 0
 
+    if args.sensors:
+        sensors = SystemSensors(
+            enable_lhm_helper=cfg.enable_lhm_helper,
+            cpu_temp_mode=cfg.cpu_temp_mode,
+        )
+        try:
+            if cfg.enable_lhm_helper and sensors.lhm_helper_available:
+                time.sleep(1.3)
+            snap = sensors.read()
+            print(f"CPU 频率：{snap.cpu_freq_mhz} MHz")
+            print(f"CPU 占用：{snap.cpu_load_pct}%")
+            print(f"CPU 温度：{snap.cpu_temp_c}°C (来源: {snap.cpu_temp_source})")
+            print(f"GPU 温度：{snap.gpu_temp_c}°C (来源: {snap.gpu_source})")
+            print(f"GPU 占用：{snap.gpu_load_pct}%")
+            if snap.cpu_temp_c is None:
+                print("提示：尚未读取到 CPU 封装温度。请运行 tools\\setup_lhm_sensor.ps1 -InstallPawnIO 安装开源签名驱动 PawnIO。")
+        finally:
+            sensors.close()
+        return 0
+
+    if args.preview is not None:
+        sensors = SystemSensors(
+            enable_lhm_helper=cfg.enable_lhm_helper,
+            cpu_temp_mode=cfg.cpu_temp_mode,
+        )
+        try:
+            if cfg.enable_lhm_helper and sensors.lhm_helper_available:
+                time.sleep(1.3)
+            snap = sensors.read()
+            renderer = ValkyrieDashboardRenderer(
+                background_image=cfg.dashboard_bg_image or None,
+                hot_temp_threshold=cfg.dashboard_hot_temp,
+            )
+            img = renderer.render(snap)
+            out_path = Path(args.preview).resolve()
+            img.save(out_path)
+            print(f"已生成 240x240 仪表盘预览图：{out_path}")
+        finally:
+            sensors.close()
+        return 0
+
+    if args.dashboard_test is not None:
+        duration = max(1.0, float(args.dashboard_test))
+        sensors = SystemSensors(
+            enable_lhm_helper=cfg.enable_lhm_helper,
+            cpu_temp_mode=cfg.cpu_temp_mode,
+        )
+        renderer = ValkyrieDashboardRenderer(
+            background_image=cfg.dashboard_bg_image or None,
+            hot_temp_threshold=cfg.dashboard_hot_temp,
+        )
+        disp = MS9132Display(
+            hid_controller=controller,
+            vid=cfg.vid,
+            pid=cfg.pid,
+            rotation=cfg.dashboard_rotation,
+            flip_h=cfg.dashboard_flip_h,
+            flip_v=cfg.dashboard_flip_v,
+        )
+        try:
+            disp.connect()
+            deadline = time.monotonic() + duration
+            idx = 0
+            print(f"正在向 AL125 实时推送监控仪表盘（持续 {duration:.0f} 秒，按 Ctrl+C 停止）...")
+            while time.monotonic() < deadline:
+                snap = sensors.read()
+                img = renderer.render(snap)
+                dt = disp.push_image(img)
+                idx += 1
+                print(
+                    f"[{idx:02d}] CPU {snap.cpu_temp_c}°C({snap.cpu_temp_source}) "
+                    f"{snap.cpu_freq_mhz}MHz {snap.cpu_load_pct}% | "
+                    f"GPU {snap.gpu_temp_c}°C {snap.gpu_load_pct}% | {dt*1000:.1f}ms",
+                    flush=True,
+                )
+                time.sleep(max(0.25, cfg.dashboard_refresh_sec))
+        except KeyboardInterrupt:
+            print("用户中断测试。")
+        finally:
+            disp.close()
+            sensors.close()
+        return 0
+
     if args.status:
         st = controller.probe_device()
         myth_path = find_mythcool_executable(cfg)
@@ -85,14 +198,10 @@ def main(argv: list[str] | None = None) -> int:
         if st.connected:
             print(f"设备名称：{st.product_name or 'MS9132'} (SN: {st.serial_number or '未知'})")
             print(f"设备路径：{st.device_path}")
-        wake_mode_map = {
-            "poke": "自动唤起窗口刷帧 (poke)",
-            "restart": "重启进程 (restart)",
-            "none": "关闭 (none)",
-        }
-        print(f"Myth.Cool 运行中：{'是' if is_mythcool_running() else '否'}")
-        print(f"Myth.Cool 路径：{myth_path or '未自动找到'}")
-        print(f"唤醒后 Myth.Cool 自愈：{wake_mode_map.get(cfg.mythcool_wake_action, cfg.mythcool_wake_action)}")
+        print(f"独立仪表盘推流：{'开启' if cfg.dashboard_enabled else '关闭'}（刷新间隔 {cfg.dashboard_refresh_sec}s，旋转 {cfg.dashboard_rotation}°）")
+        print(f"开源 LHM 温度助手：{'已部署' if DEFAULT_LHM_HELPER.exists() else '未部署（运行 tools\\setup_lhm_sensor.ps1）'}")
+        print(f"Myth.Cool 运行中：{'是（注意：会占用 MI_03 画面通道）' if is_mythcool_running() else '否（MI_03 通道空闲）'}")
+        print(f"Myth.Cool 路径：{myth_path or '未找到'}")
         print(f"开机自动启动（当前用户）：{'开启' if is_autostart_enabled() else '关闭'}")
         print(f"配置文件：{DEFAULT_CONFIG_PATH}")
         print(f"日志文件：{DEFAULT_LOG_FILE}")
@@ -124,8 +233,15 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("检测到已有 AL125 监听实例正在运行，本次启动自动退出。")
         return 0
 
+    # 将可能新增的默认配置字段平滑补写到 config.json，便于用户查阅修改
     try:
-        app = TrayWatcherApp(cfg, controller)
+        save_config(cfg, DEFAULT_CONFIG_PATH)
+    except Exception:
+        pass
+
+    try:
+        streamer = DashboardStreamer(cfg, controller)
+        app = TrayWatcherApp(cfg, controller, streamer=streamer)
         return app.run()
     except Exception:
         logger.exception("AL125 后台服务发生未捕获异常")

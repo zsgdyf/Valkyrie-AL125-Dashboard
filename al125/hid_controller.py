@@ -172,6 +172,16 @@ class MS9132Controller:
             self._wake_generation += 1
             self._wake_cancel_event.set()
 
+    def mark_screen_on(self, action_label: str = "仪表盘推流") -> None:
+        """由外部画面推流冷启动成功后同步标记屏幕已亮屏。"""
+        with self._lock:
+            self._state.connected = True
+            self._state.screen_state = "on"
+            self._state.last_action = action_label
+            self._state.last_error = ""
+            self._state.last_update_ts = time.time()
+        self._notify_state_change()
+
     def send_commands(self, cmds: Iterable[bytes], action_label: str = "HID 控制") -> bool:
         """向 MS9132 控制通道发送一组 8 字节载荷，失败时自动重新枚举并重试。"""
         cmd_list = [bytes(c) for c in cmds]
@@ -281,6 +291,74 @@ class MS9132Controller:
         """使用 B6 指令写入 MS9132 的 16 位 XDATA 寄存器。"""
         cmd = build_b6_write_cmd(addr, value)
         return self.send_commands([cmd], action_label=f"写寄存器 0x{addr:04X}=0x{value & 0xFF:02X}")
+
+    def run_feature_sequence(
+        self,
+        sequence: Iterable[tuple[bytes, bool]],
+        action_label: str = "HID 序列",
+        tolerate_read_error: bool = True,
+    ) -> tuple[int, int]:
+        """在单次打开的 MI_00 会话中批量执行 `(payload8, need_read)` 序列。
+
+        返回 `(总条数, 写失败条数)`；未找到设备时抛出 RuntimeError。
+        """
+        items = [(bytes(p[:8]), bool(need_read)) for p, need_read in sequence]
+        if not items:
+            return 0, 0
+
+        with self._lock:
+            target = self._find_target_device()
+            if target is None:
+                self._state.connected = False
+                self._state.device_path = ""
+                self._state.last_error = "未找到 MS9132 HID 控制通道"
+                self._state.last_update_ts = time.time()
+                self._notify_state_change()
+                raise RuntimeError("未找到 MS9132 HID 控制通道")
+
+            path_raw = target["path"]
+            path_str = path_raw.decode("utf-8", errors="ignore") if isinstance(path_raw, bytes) else str(path_raw)
+            dev = hid.device()
+            errors = 0
+            try:
+                dev.open_path(path_raw)
+                for payload, need_read in items:
+                    report = bytes([REPORT_ID]) + payload.ljust(8, b"\x00")[:8]
+                    try:
+                        written = dev.send_feature_report(report)
+                        if written < EXPECTED_REPORT_LEN:
+                            raise OSError(f"HID Feature Report 返回长度异常: {written}")
+                        if need_read:
+                            try:
+                                dev.get_feature_report(REPORT_ID, EXPECTED_REPORT_LEN)
+                            except Exception as read_exc:
+                                if not tolerate_read_error:
+                                    raise read_exc
+                    except Exception as exc:
+                        errors += 1
+                        if errors <= 3:
+                            logger.warning(
+                                "[%s] 命令 %s 执行失败: %s",
+                                action_label,
+                                payload[:3].hex(" ").upper(),
+                                exc,
+                            )
+
+                self._state.connected = True
+                self._state.device_path = path_str
+                self._state.product_name = (target.get("product_string") or "").strip()
+                self._state.serial_number = (target.get("serial_number") or "").strip()
+                self._state.last_action = action_label
+                self._state.last_error = "" if errors == 0 else f"{action_label} 失败 {errors} 条"
+                self._state.last_update_ts = time.time()
+            finally:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+
+        self._notify_state_change()
+        return len(items), errors
 
     def screen_off(self, reason: str = "手动关屏") -> bool:
         """关闭视频输出并执行主控软断电（若有配置则追加 B6 GPIO 熄屏写入）。"""

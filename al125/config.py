@@ -58,6 +58,26 @@ class AppConfig:
     gpio_off_writes: list[dict[str, str]] = field(default_factory=list)
     gpio_on_writes: list[dict[str, str]] = field(default_factory=list)
 
+    # ---- 独立 AL125 240x240 硬件监控仪表盘推流配置（无需 Myth.Cool） ----
+    dashboard_enabled: bool = True
+    # 推流刷新间隔（秒），默认 1.0s（兼顾实时性与极低 CPU 占用）
+    dashboard_refresh_sec: float = 1.0
+    # 画面顺时针旋转角度：0 / 90 / 180 / 270
+    dashboard_rotation: int = 0
+    # 画面水平/垂直镜像开关
+    dashboard_flip_h: bool = False
+    dashboard_flip_v: bool = False
+    # 可选自定义背景图路径（留空使用官方同款哑光深炭底色）
+    dashboard_bg_image: str = ""
+    # 高温告警变色阈值（°C）
+    dashboard_hot_temp: int = 80
+    # 是否启用内嵌开源 LibreHardwareMonitorLib 助手采集 Intel CPU 真实封装温度
+    enable_lhm_helper: bool = True
+    # CPU 温度传感器点位偏好："core_average"（核心平均，贴近游戏加加）| "package"（封装热点）| "core_max"（最高核心）
+    cpu_temp_mode: str = "core_average"
+    # S3 唤醒后等待 USB 枚举稳定再自动冷启动重连推流的延迟（秒）
+    wake_resume_dashboard_delay_sec: float = 2.0
+
     # 日志轮转配置
     log_level: str = "INFO"
     log_max_bytes: int = 1024 * 1024  # 单文件 1 MB
@@ -99,6 +119,8 @@ class AppConfig:
             cfg.mythcool_wake_action = "none"
         if cfg.mythcool_hide_mode not in ("hide", "minimize"):
             cfg.mythcool_hide_mode = "hide"
+        if cfg.cpu_temp_mode not in ("core_average", "package", "core_max"):
+            cfg.cpu_temp_mode = "core_average"
         cfg.restart_mythcool_on_wake = (cfg.mythcool_wake_action == "restart")
         return cfg
 

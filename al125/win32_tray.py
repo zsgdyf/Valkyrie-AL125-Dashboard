@@ -18,9 +18,10 @@ import threading
 import time
 
 from .autostart import is_autostart_enabled, set_autostart
-from .config import AppConfig, DEFAULT_LOG_DIR
+from .config import AppConfig, DEFAULT_CONFIG_PATH, DEFAULT_LOG_DIR, save_config
 from .hid_controller import DeviceState, MS9132Controller
 from .mythcool import heal_mythcool_on_wake, open_mythcool
+from .streamer import DashboardStreamer, StreamerStatus
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,10 @@ DIB_RGB_COLORS = 0
 
 # 右键菜单命令 ID
 IDM_STATUS = 1001
+IDM_METRICS = 1011
+IDM_TOGGLE_DASHBOARD = 1012
+IDM_RECONNECT_DASHBOARD = 1013
+IDM_TOGGLE_TEMP_MODE = 1014
 IDM_SCREEN_OFF = 1002
 IDM_SCREEN_ON = 1003
 IDM_OPEN_MYTHCOOL = 1004
@@ -370,9 +375,15 @@ class TrayWatcherApp:
     WINDOW_CLASS = "ValkyrieAL125TrayWatcher"
     TRAY_UID = 1
 
-    def __init__(self, cfg: AppConfig, controller: MS9132Controller) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        controller: MS9132Controller,
+        streamer: DashboardStreamer | None = None,
+    ) -> None:
         self._cfg = cfg
         self._ctrl = controller
+        self._streamer = streamer or DashboardStreamer(cfg, controller)
         self._hwnd: wintypes.HWND | None = None
         self._hinst: wintypes.HMODULE | None = None
         self._wndproc_ref: WNDPROC | None = None
@@ -384,8 +395,9 @@ class TrayWatcherApp:
         self._device_change_timer: threading.Timer | None = None
         self._device_change_lock = threading.Lock()
 
-        # 绑定控制器状态回调 -> 线程安全投递到 UI 线程刷新托盘
+        # 绑定控制器与推流器状态回调 -> 线程安全投递到 UI 线程刷新托盘
         self._ctrl.set_state_callback(self._on_device_state_changed)
+        self._streamer.set_status_callback(self._on_streamer_status_changed)
 
     def _init_icons(self) -> None:
         """初始化 4 种状态的内存矢量图标。"""
@@ -412,8 +424,9 @@ class TrayWatcherApp:
         return self._icons.get(state.screen_state, self._icons["unknown"])
 
     def _build_tooltip(self, state: DeviceState) -> str:
-        autostart_str = "已开启" if is_autostart_enabled() else "未开启"
-        tip = f"瓦尔基里 AL125 控制\n{state.status_summary()}\n开机自启：{autostart_str}"
+        st_stream = self._streamer.status
+        line2 = st_stream.metrics_summary() if st_stream.enabled else state.status_summary()
+        tip = f"瓦尔基里 AL125 仪表盘\n{state.status_summary()}\n{line2}"
         return tip[:127]
 
     def _make_nid(self, flags: int, state: DeviceState | None = None) -> NOTIFYICONDATAW:
@@ -499,6 +512,11 @@ class TrayWatcherApp:
         if self._hwnd:
             user32.PostMessageW(self._hwnd, WM_APP_REFRESH_TRAY, 0, 0)
 
+    def _on_streamer_status_changed(self, _status: StreamerStatus) -> None:
+        """推流器状态更新时投递到主线程刷新托盘提示。"""
+        if self._hwnd:
+            user32.PostMessageW(self._hwnd, WM_APP_REFRESH_TRAY, 0, 0)
+
     def _schedule_device_probe(self, delay_sec: float = 1.0) -> None:
         """对高频 WM_DEVICECHANGE 做防抖合并后再探测设备。"""
         with self._device_change_lock:
@@ -513,9 +531,16 @@ class TrayWatcherApp:
         threading.Thread(target=target, name=name, daemon=True).start()
 
     def _handle_wake_recovered(self, ok: bool) -> None:
-        """系统唤醒恢复完成后的后续处理（含普通权限窗口唤醒刷帧或重启 Myth.Cool）。"""
+        """系统唤醒恢复完成后的后续处理（优先使用独立仪表盘自动冷启动重连推流）。"""
         if not ok:
-            self.post_balloon("AL125 唤醒异常", "唤醒后未检测到 MS9132 设备，请在托盘重试开屏。", warning=True)
+            self.post_balloon("AL125 唤醒提示", "唤醒初次未检测到设备，推流器将继续自动重连。", warning=True)
+
+        # 独立仪表盘启用时：无需 Myth.Cool，直接触发冷启动重连并重推监控画面
+        if self._streamer.status.enabled:
+            delay = max(0.5, float(self._cfg.wake_resume_dashboard_delay_sec))
+            logger.info("独立仪表盘已启用，%.1f 秒后自动冷启动重连并恢复画面推流", delay)
+            self._streamer.resume_streaming(delay_sec=delay, force_reconnect=True, reason="S3唤醒恢复")
+            return
 
         action = self._cfg.mythcool_wake_action
         if action == "none":
@@ -536,6 +561,7 @@ class TrayWatcherApp:
             return
 
         state = self._ctrl.state
+        stream_st = self._streamer.status
         autostart_on = is_autostart_enabled()
 
         hmenu = user32.CreatePopupMenu()
@@ -543,11 +569,23 @@ class TrayWatcherApp:
             return
 
         try:
-            user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_STATUS, state.status_summary())
+            user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_STATUS, f"{state.status_summary()} | {stream_st.short_summary()}")
+            user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_METRICS, stream_st.metrics_summary())
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+
+            dash_flags = MF_STRING | (MF_CHECKED if stream_st.enabled else 0)
+            user32.AppendMenuW(hmenu, dash_flags, IDM_TOGGLE_DASHBOARD, "独立仪表盘实时推流（免 Myth.Cool）")
+            temp_mode_label = (
+                "CPU 温度点位：核心平均（点击切封装热点）"
+                if self._cfg.cpu_temp_mode == "core_average"
+                else "CPU 温度点位：封装热点（点击切核心平均）"
+            )
+            user32.AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE_TEMP_MODE, temp_mode_label)
+            user32.AppendMenuW(hmenu, MF_STRING, IDM_RECONNECT_DASHBOARD, "重新连接并刷新画面")
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+
             user32.AppendMenuW(hmenu, MF_STRING, IDM_SCREEN_OFF, "手动关闭屏幕")
             user32.AppendMenuW(hmenu, MF_STRING, IDM_SCREEN_ON, "手动开启屏幕")
-            user32.AppendMenuW(hmenu, MF_STRING, IDM_OPEN_MYTHCOOL, "打开 Myth.Cool")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
 
             auto_flags = MF_STRING | (MF_CHECKED if autostart_on else 0)
@@ -577,8 +615,42 @@ class TrayWatcherApp:
 
     def _handle_menu_command(self, cmd_id: int) -> None:
         """处理托盘右键菜单命令。"""
-        if cmd_id == IDM_SCREEN_OFF:
+        if cmd_id == IDM_TOGGLE_DASHBOARD:
+            new_enabled = not self._streamer.status.enabled
+            self._cfg.dashboard_enabled = new_enabled
+            try:
+                save_config(self._cfg, DEFAULT_CONFIG_PATH)
+            except Exception as exc:
+                logger.warning("保存仪表盘开关配置失败: %s", exc)
+            self._streamer.set_enabled(new_enabled)
+            self.post_balloon(
+                "AL125 仪表盘推流",
+                "已开启独立实时仪表盘推流" if new_enabled else "已关闭独立推流（已释放 MI_03 通道）",
+            )
+
+        elif cmd_id == IDM_TOGGLE_TEMP_MODE:
+            new_mode = "package" if self._cfg.cpu_temp_mode == "core_average" else "core_average"
+            self._cfg.cpu_temp_mode = new_mode
+            try:
+                save_config(self._cfg, DEFAULT_CONFIG_PATH)
+            except Exception as exc:
+                logger.warning("保存 CPU 温度点位配置失败: %s", exc)
+            self._streamer.set_cpu_temp_mode(new_mode)
+            mode_cn = "核心平均温度 (Core Average)" if new_mode == "core_average" else "封装峰值温度 (CPU Package)"
+            self.post_balloon("CPU 温度点位已切换", f"当前使用：{mode_cn}")
+
+        elif cmd_id == IDM_RECONNECT_DASHBOARD:
+            def _do_reconnect() -> None:
+                if not self._streamer.status.enabled:
+                    self._streamer.set_enabled(True)
+                else:
+                    self._streamer.request_reconnect()
+                self.post_balloon("AL125 画面刷新", "已触发 MS9132 冷启动重连与画面刷新。")
+            self._run_async(_do_reconnect, "tray-reconnect")
+
+        elif cmd_id == IDM_SCREEN_OFF:
             def _do_off() -> None:
+                self._streamer.pause_for_screen_off(reason="托盘手动关屏")
                 if not self._ctrl.screen_off(reason="托盘手动关屏"):
                     self.post_balloon("AL125 关屏失败", "未检测到设备或 HID 发送失败，请查看日志。", warning=True)
             self._run_async(_do_off, "tray-screen-off")
@@ -587,6 +659,8 @@ class TrayWatcherApp:
             def _do_on() -> None:
                 if not self._ctrl.screen_on(reason="托盘手动开屏"):
                     self.post_balloon("AL125 开屏失败", "未检测到设备或 HID 发送失败，请查看日志。", warning=True)
+                elif self._streamer.status.enabled:
+                    self._streamer.resume_streaming(delay_sec=0.3, force_reconnect=True, reason="托盘手动开屏")
             self._run_async(_do_on, "tray-screen-on")
 
         elif cmd_id == IDM_OPEN_MYTHCOOL:
@@ -621,29 +695,33 @@ class TrayWatcherApp:
         elif cmd_id == IDM_EXIT:
             logger.info("收到托盘退出指令，准备退出...")
             self._ctrl.cancel_pending_wake()
+            self._streamer.stop()
             self._remove_tray_icon()
             if self._hwnd:
                 user32.DestroyWindow(self._hwnd)
 
     def _toggle_screen_quick(self) -> None:
-        """托盘左键双击快捷切换开/关屏。"""
+        """托盘左键双击快捷切换开/关屏（同步暂停或恢复仪表盘推流）。"""
         def _do_toggle() -> None:
             st = self._ctrl.state
             if st.screen_state == "off":
-                self._ctrl.screen_on(reason="托盘双击开屏")
+                if self._ctrl.screen_on(reason="托盘双击开屏") and self._streamer.status.enabled:
+                    self._streamer.resume_streaming(delay_sec=0.3, force_reconnect=True, reason="托盘双击开屏")
             else:
+                self._streamer.pause_for_screen_off(reason="托盘双击关屏")
                 self._ctrl.screen_off(reason="托盘双击关屏")
         self._run_async(_do_toggle, "tray-toggle")
 
     def _wnd_proc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         if msg == WM_POWERBROADCAST:
             if wparam == PBT_APMSUSPEND:
-                logger.info("收到 WM_POWERBROADCAST(PBT_APMSUSPEND)，同步关闭 AL125 屏幕")
+                logger.info("收到 WM_POWERBROADCAST(PBT_APMSUSPEND)，先暂停推流再同步关闭 AL125 屏幕")
+                self._streamer.pause_for_screen_off(reason="S3睡眠")
                 self._ctrl.screen_off(reason="S3睡眠")
                 return 1
             if wparam in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
                 src = "PBT_APMRESUMEAUTOMATIC" if wparam == PBT_APMRESUMEAUTOMATIC else "PBT_APMRESUMESUSPEND"
-                logger.info("收到 WM_POWERBROADCAST(%s)，调度异步唤醒恢复", src)
+                logger.info("收到 WM_POWERBROADCAST(%s)，调度异步唤醒恢复与仪表盘重连", src)
                 self._ctrl.trigger_wake_recovery_async(
                     source=src,
                     on_recovered=self._handle_wake_recovered,
@@ -655,7 +733,8 @@ class TrayWatcherApp:
 
         elif msg == WM_ENDSESSION:
             if wparam:
-                logger.info("收到 WM_ENDSESSION，同步关闭 AL125 屏幕")
+                logger.info("收到 WM_ENDSESSION，暂停推流并同步关闭 AL125 屏幕")
+                self._streamer.pause_for_screen_off(reason="系统关机或注销")
                 self._ctrl.screen_off(reason="系统关机或注销")
             return 0
 
@@ -738,10 +817,11 @@ class TrayWatcherApp:
             raise OSError(f"CreateWindowExW 失败，Win32 错误码={err}")
 
         try:
-            # 启动时先做一次只读设备探测，让托盘图标立即显示真实在线状态
+            # 启动时先做一次只读设备探测，再挂载托盘并启动后台仪表盘推流守护线程
             self._ctrl.probe_device()
             self._add_tray_icon()
-            logger.info("AL125 自动休眠后台监听与系统托盘已就绪")
+            self._streamer.start()
+            logger.info("AL125 独立仪表盘推流与系统电源监听已就绪")
 
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -749,8 +829,9 @@ class TrayWatcherApp:
                 user32.DispatchMessageW(ctypes.byref(msg))
             return 0
         finally:
+            self._streamer.stop()
             self._remove_tray_icon()
             self._destroy_icons()
             if self._hinst:
                 user32.UnregisterClassW(self.WINDOW_CLASS, self._hinst)
-            logger.info("AL125 后台监听已安全退出")
+            logger.info("AL125 后台服务已安全退出")
