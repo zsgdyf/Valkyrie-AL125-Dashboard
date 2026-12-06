@@ -9,7 +9,8 @@
 
 param(
     [switch]$InstallPawnIO,
-    [switch]$ForceRedownload
+    [switch]$ForceRedownload,
+    [switch]$SkipSelfTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,5 +76,9 @@ if ($PawnService) {
     }
 }
 
-Write-Host "`n部署完成！正在执行一次快速自检..." -ForegroundColor Cyan
-& $OutExe --once
+if (-not $SkipSelfTest) {
+    Write-Host "`n部署完成！正在执行一次快速自检..." -ForegroundColor Cyan
+    & $OutExe --once
+} else {
+    Write-Host "`n部署与编译完成（已跳过硬件自检）。" -ForegroundColor Green
+}

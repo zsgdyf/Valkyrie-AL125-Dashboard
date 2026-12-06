@@ -36,7 +36,7 @@ jobs:
       - name: 部署开源 LibreHardwareMonitorLib 并编译传感器助手
         shell: pwsh
         run: |
-          powershell -ExecutionPolicy Bypass -File .\tools\setup_lhm_sensor.ps1
+          pwsh -NoProfile -File .\tools\setup_lhm_sensor.ps1 -SkipSelfTest
 
       - name: 确定发布版本号
         id: ver
@@ -55,7 +55,7 @@ jobs:
       - name: 打包 Windows 64位绿色便携版
         shell: pwsh
         run: |
-          powershell -ExecutionPolicy Bypass -File .\tools\build_release.ps1 -Version "${{ steps.ver.outputs.tag }}"
+          pwsh -NoProfile -File .\tools\build_release.ps1 -Version "${{ steps.ver.outputs.tag }}"
 
       - name: 打包后烟雾自检（验证 exe 可独立运行）
         shell: pwsh
@@ -63,8 +63,12 @@ jobs:
           $exe = Get-ChildItem ".\release_out\*\AL125_Dashboard.exe" | Select-Object -First 1
           if (-not $exe) { throw "未找到打包后的 AL125_Dashboard.exe" }
           Write-Host "Found EXE: $($exe.FullName)"
-          & $exe.FullName --version
-          if ($LASTEXITCODE -ne 0) { throw "AL125_Dashboard.exe --version 执行失败" }
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "--version" -Wait -PassThru
+          Write-Host "--version exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "AL125_Dashboard.exe --version 执行失败（退出码 $($p.ExitCode)）" }
+          $p2 = Start-Process -FilePath $exe.FullName -ArgumentList "--help" -Wait -PassThru
+          Write-Host "--help exit code: $($p2.ExitCode)"
+          if ($p2.ExitCode -ne 0) { throw "AL125_Dashboard.exe --help 执行失败（退出码 $($p2.ExitCode)）" }
 
       - name: 发布到 GitHub Releases
         if: startsWith(github.ref, 'refs/tags/v')
@@ -84,7 +88,7 @@ jobs:
             - **S3 唤醒自动重连**：系统从 S3 睡眠唤醒后约 2 秒自动冷启动重连并恢复仪表盘画面，不再停留在默认 Logo。
 
             ### 快速使用
-            1. 下载下方 `Valkyrie_AL125_Dashboard_${{ steps.ver.outputs.tag }}_win64.zip` 并解压到任意英文/中文目录（避免放在临时文件夹）；
+            1. 下载下方 `Valkyrie_AL125_Dashboard_${{ steps.ver.outputs.tag }}_win64.zip` 并解压到任意目录（避免放在临时文件夹）；
             2. 完全退出官方 `Myth.Cool` 并取消其开机自启；
             3. 双击 `2_一键安装PawnIO温度驱动(可选).bat` 安装开源微软签名驱动（如需直读 CPU 真实温度）；
             4. 双击 `1_一键配置开机自启(推荐).bat` 确认一次 UAC，即刻点亮屏幕并启用开机零弹窗自启。
