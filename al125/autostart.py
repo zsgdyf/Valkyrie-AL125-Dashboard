@@ -18,12 +18,14 @@ logger = logging.getLogger(__name__)
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "ValkyrieAL125AutoSleep"
-ENTRY_SCRIPT = PROJECT_ROOT / "al125_auto_sleep.pyw"
+ENTRY_SCRIPT = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else (PROJECT_ROOT / "al125_auto_sleep.pyw")
 
 
 def find_pythonw_executable() -> Path:
     """查找当前 Python 环境对应的 pythonw.exe（无控制台窗口解释器）。"""
     current = Path(sys.executable)
+    if getattr(sys, "frozen", False):
+        return current
     if current.name.lower() == "pythonw.exe" and current.is_file():
         return current
 
@@ -39,7 +41,9 @@ def find_pythonw_executable() -> Path:
 
 
 def build_autostart_command(script_path: Path = ENTRY_SCRIPT) -> str:
-    """构造写入注册表的静默启动命令行。"""
+    """构造写入注册表的静默启动命令行（兼容 PyInstaller 打包 exe 与源码 .pyw）。"""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
     pythonw = find_pythonw_executable()
     return f'"{pythonw}" "{script_path.resolve()}"'
 

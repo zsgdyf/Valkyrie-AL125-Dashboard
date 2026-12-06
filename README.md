@@ -39,6 +39,7 @@
 
 ```text
 Valkyrie_AL125_CloseScreen/
+├── .github/workflows/release.yml # GitHub Actions 推送 v* 标签自动打包并发布 Release
 ├── al125_auto_sleep.pyw          # 主入口（后台托盘常驻 + 命令行调试工具）
 ├── requirements.txt              # Python 依赖清单（hidapi / pyusb / Pillow / numpy）
 ├── assets/                       # README 仪表盘渲染效果图
@@ -58,6 +59,8 @@ Valkyrie_AL125_CloseScreen/
 ├── tools/
 │   ├── sensor_helper.cs          # 极简 C# 开源传感器采集助手源码（调用 LibreHardwareMonitorLib）
 │   ├── setup_lhm_sensor.ps1      # 一键下载 LHM v0.9.6、编译助手并可选安装 PawnIO 驱动
+│   ├── make_icon.py              # 生成黑金机甲风多尺寸应用图标 assets/al125.ico
+│   ├── build_release.ps1         # 一键打包免 Python 的 Windows 绿色便携版 (.exe + .zip)
 │   └── gpio_probe.py             # 暗室专用 MS9132 B5/B6 GPIO 寄存器探测脚本
 ├── install_elevated_autostart.ps1 # 一键注册最高权限零弹窗开机计划任务并立即启动（推荐）
 ├── install_autostart.ps1         # 普通用户权限注册表开机自启并后台启动
@@ -68,7 +71,18 @@ Valkyrie_AL125_CloseScreen/
 
 ## 快速部署与使用
 
-### 1. 安装 Python 依赖
+### 方式 A（推荐，免 Python）：直接下载绿色便携版
+
+前往本仓库 **[GitHub Releases](https://github.com/zsgdyf/Valkyrie_AL125_CloseScreen/releases)** 下载最新版 `Valkyrie_AL125_Dashboard_v*_win64.zip` 并解压到任意目录：
+1. 完全退出官方 `Myth.Cool`（并取消其开机自启）。
+2. （推荐）双击 `2_一键安装PawnIO温度驱动(可选).bat` 安装微软签名的开源驱动，用于免第三方软件直读 Intel/AMD CPU 真实温度。
+3. 双击 `1_一键配置开机自启(推荐).bat` 确认一次 UAC，即刻点亮 240×240 监控仪表盘并启用开机零弹窗自启（若仅临时试用可直接双击 `AL125_Dashboard.exe`）。
+
+---
+
+### 方式 B：从源码运行或自行打包
+
+#### 1. 安装 Python 依赖
 
 ```powershell
 python -m pip install -r .\requirements.txt

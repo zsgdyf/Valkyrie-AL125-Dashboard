@@ -14,6 +14,9 @@
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -21,6 +24,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .config import PROJECT_ROOT
 from .hid_controller import MS9132Controller
 
 logger = logging.getLogger(__name__)
@@ -272,9 +276,21 @@ class MS9132Display:
         with self._lock:
             self.close()
 
-            backend = libusb0.get_backend()
+            # 显式探测 libusb0.dll 路径，避免 PyInstaller 冻结模式下 find_library 失效
+            def _find_libusb0(name: str) -> str | None:
+                candidates = [
+                    PROJECT_ROOT / "libusb0.dll",
+                    PROJECT_ROOT / "_internal" / "libusb0.dll",
+                    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "libusb0.dll",
+                ]
+                for p in candidates:
+                    if p.is_file():
+                        return str(p)
+                return None
+
+            backend = libusb0.get_backend(find_library=_find_libusb0) or libusb0.get_backend()
             if backend is None:
-                raise RuntimeError("未加载到 libusb0 后端（请确认 C:\\Windows\\System32\\libusb0.dll 存在）")
+                raise RuntimeError("未加载到 libusb0 后端（请确认已安装官方 MS USB Display 驱动或 libusb-win32）")
 
             # 1. 先执行 MI_00 HID 冷启动初始化（76 条），顺序与实测通过的参考驱动保持一致
             total, errors = self._hid.run_feature_sequence(

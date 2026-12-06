@@ -7,10 +7,19 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+import sys
 from typing import Any
 
-# 项目根目录（即 al125_auto_sleep.pyw 所在目录）
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+def get_app_root() -> Path:
+    """获取程序根目录：PyInstaller 冻结模式取 exe 所在目录，源码模式取仓库根目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+# 项目/程序根目录（保证打包为 exe 后 config.json、logs/、vendor/ 均落在 exe 同级目录）
+PROJECT_ROOT = get_app_root()
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 DEFAULT_LOG_DIR = PROJECT_ROOT / "logs"
 DEFAULT_LOG_FILE = DEFAULT_LOG_DIR / "al125_sleep.log"

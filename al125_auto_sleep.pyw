@@ -18,7 +18,10 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import os
 from pathlib import Path
+import sys
 import time
 
 from al125 import __version__
@@ -78,7 +81,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _attach_parent_console_if_needed() -> None:
+    """在 PyInstaller --noconsole 冻结模式下执行 CLI 参数时，挂载父控制台或安全回退空设备。"""
+    if not getattr(sys, "frozen", False):
+        return
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # ATTACH_PARENT_PROCESS = 0xFFFFFFFF
+        if kernel32.AttachConsole(0xFFFFFFFF):
+            if sys.stdout is None:
+                sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            if sys.stderr is None:
+                sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            return
+    except Exception:
+        pass
+    # 无父控制台时（如 CI 管道或双击带参），回退到 os.devnull 避免 argparse 写 stdout 崩溃
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = argv if argv is not None else sys.argv[1:]
+    if raw_argv:
+        _attach_parent_console_if_needed()
     args = parse_args(argv)
     cfg = load_config(DEFAULT_CONFIG_PATH)
 
@@ -94,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         args.install_autostart,
         args.uninstall_autostart,
     ])
-    logger = setup_logging(cfg, log_file=DEFAULT_LOG_FILE, console=is_cli_mode)
+    logger = setup_logging(cfg, log_file=DEFAULT_LOG_FILE, console=is_cli_mode and sys.stderr is not None)
     controller = MS9132Controller(cfg)
 
     if args.install_autostart:

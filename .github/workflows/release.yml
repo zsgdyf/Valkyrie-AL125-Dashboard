@@ -1,0 +1,93 @@
+name: 构建并发布 Windows 便携版 Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选发布版本号（例如 v2.0.0，留空则使用 al125/__init__.py 版本）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 3.12 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 安装依赖与 PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: 部署开源 LibreHardwareMonitorLib 并编译传感器助手
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\tools\setup_lhm_sensor.ps1
+
+      - name: 确定发布版本号
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } elseif ("${{ github.event.inputs.tag }}" -ne "") {
+            $tag = "${{ github.event.inputs.tag }}"
+          } else {
+            $v = (& python -c "import al125; print(al125.__version__)").Trim()
+            $tag = "v$v"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: 打包 Windows 64位绿色便携版
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\tools\build_release.ps1 -Version "${{ steps.ver.outputs.tag }}"
+
+      - name: 打包后烟雾自检（验证 exe 可独立运行）
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem ".\release_out\*\AL125_Dashboard.exe" | Select-Object -First 1
+          if (-not $exe) { throw "未找到打包后的 AL125_Dashboard.exe" }
+          Write-Host "Found EXE: $($exe.FullName)"
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "AL125_Dashboard.exe --version 执行失败" }
+
+      - name: 发布到 GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "瓦尔基里 AL125 独立仪表盘 ${{ steps.ver.outputs.tag }}"
+          generate_release_notes: true
+          body: |
+            ## 瓦尔基里 (Valkyrie) AL125 独立 240×240 监控仪表盘（Windows 免 Python 绿色便携版）
+
+            彻底脱离官方 `Myth.Cool`，解压即用！
+
+            ### 核心亮点
+            - **1:1 复刻黑金机甲监控仪表盘**：2× 超采样渲染，实时显示 CPU 温度（高温 ≥80°C 自动红橙告警）、CPU 频率、CPU 占用（动态圆环）、GPU 温度、GPU 占用（动态圆环）。
+            - **极低占用与免换驱动**：直接复用官方 `MS USB Display`（`libusb0`）驱动，单帧推送 ~5ms，内存占用约 100MB。
+            - **多点位 CPU 温度直读**：内置开源 `LibreHardwareMonitorLib` 轻量采集助手（配合微软签名驱动 `PawnIO`），支持托盘右键一键切换「核心平均（贴近游戏加加）/ 封装热点」，同时免费兼容 AIDA64 / HWiNFO64 / Core Temp 共享内存。
+            - **S3 唤醒自动重连**：系统从 S3 睡眠唤醒后约 2 秒自动冷启动重连并恢复仪表盘画面，不再停留在默认 Logo。
+
+            ### 快速使用
+            1. 下载下方 `Valkyrie_AL125_Dashboard_${{ steps.ver.outputs.tag }}_win64.zip` 并解压到任意英文/中文目录（避免放在临时文件夹）；
+            2. 完全退出官方 `Myth.Cool` 并取消其开机自启；
+            3. 双击 `2_一键安装PawnIO温度驱动(可选).bat` 安装开源微软签名驱动（如需直读 CPU 真实温度）；
+            4. 双击 `1_一键配置开机自启(推荐).bat` 确认一次 UAC，即刻点亮屏幕并启用开机零弹窗自启。
+          files: |
+            release_out/*.zip
+            release_out/*.sha256

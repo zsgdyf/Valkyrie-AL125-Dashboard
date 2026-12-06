@@ -6,9 +6,13 @@ __pycache__/
 venv/
 *.egg-info/
 
-# 运行时日志、外部下载传感器组件与本地个性化配置
+# 运行时日志、外部下载传感器组件、打包产物与本地个性化配置
 logs/
 vendor/
+build/
+dist/
+release_out/
+*.spec
 *.log
 *.log.*
 config.json
