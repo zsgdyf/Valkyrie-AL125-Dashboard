@@ -236,7 +236,7 @@ $GuideTxt = @"
 【卸载方法】
 - 双击运行「3_一键卸载开机自启.bat」，然后直接删除本文件夹即可，零系统残留。
 
-项目开源主页：https://github.com/zsgdyf/Valkyrie-AL125-LCD
+项目开源主页：https://github.com/zsgdyf/Valkyrie-AL125-Dashboard
 "@
 [System.IO.File]::WriteAllText((Join-Path $StageDir "使用说明.txt"), $GuideTxt, [System.Text.UTF8Encoding]::new($true))
 
