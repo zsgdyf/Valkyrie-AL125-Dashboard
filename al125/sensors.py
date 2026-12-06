@@ -148,8 +148,92 @@ class _PdhFmtCounterValue(ctypes.Structure):
     ]
 
 
+class _GroupAffinity(ctypes.Structure):
+    _fields_ = [
+        ("Mask", ctypes.c_size_t),
+        ("Group", wintypes.WORD),
+        ("Reserved", wintypes.WORD * 3),
+    ]
+
+
+CPU_FREQ_SOURCES: tuple[str, ...] = ("pdh_pcore", "pdh", "lhm_max")
+
+
+def _detect_pcore_pdh_instances() -> list[str]:
+    """检测混合架构 CPU 的 P-Core（性能核）PDH 逻辑处理器实例名（如 '0,0'）。
+
+    通过 Win32 GetLogicalProcessorInformationEx(RelationProcessorCore) 读取各物理核心的
+    EfficiencyClass（能效等级）：
+    - 在 Intel 12/13/14 代等大小核架构上，性能核（P-Core）的 EfficiencyClass 高于能效核（E-Core），
+      返回所有最高 EfficiencyClass 核心对应的 PDH 实例名列表。
+    - 在非混合架构 CPU（所有核心 EfficiencyClass 相同）上返回空列表，直接复用 _Total 计数器即可。
+    """
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetLogicalProcessorInformationEx.argtypes = [
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetLogicalProcessorInformationEx.restype = wintypes.BOOL
+
+        relation_processor_core = 0
+        buf_size = wintypes.DWORD(0)
+        kernel32.GetLogicalProcessorInformationEx(relation_processor_core, None, ctypes.byref(buf_size))
+        if buf_size.value == 0:
+            return []
+
+        buf = ctypes.create_string_buffer(buf_size.value)
+        if not kernel32.GetLogicalProcessorInformationEx(relation_processor_core, buf, ctypes.byref(buf_size)):
+            return []
+
+        raw = buf.raw
+        ga_size = ctypes.sizeof(_GroupAffinity)
+        mask_bits = ctypes.sizeof(ctypes.c_size_t) * 8
+        cores: list[tuple[int, list[str]]] = []
+
+        offset = 0
+        while offset + 32 <= buf_size.value:
+            rel, rec_size = struct.unpack_from("<II", raw, offset)
+            if rec_size < 32 or offset + rec_size > buf_size.value:
+                break
+            if rel == relation_processor_core:
+                _flags, eff_class = struct.unpack_from("<BB", raw, offset + 8)
+                group_count = struct.unpack_from("<H", raw, offset + 30)[0]
+                instances: list[str] = []
+                for g_idx in range(group_count):
+                    ga_off = offset + 32 + g_idx * ga_size
+                    if ga_off + ga_size > offset + rec_size:
+                        break
+                    ga = _GroupAffinity.from_buffer_copy(raw, ga_off)
+                    for bit in range(mask_bits):
+                        if (ga.Mask >> bit) & 1:
+                            instances.append(f"{ga.Group},{bit}")
+                if instances:
+                    cores.append((eff_class, instances))
+            offset += rec_size
+
+        if not cores:
+            return []
+
+        eff_classes = {eff for eff, _ in cores}
+        # 仅混合架构（存在多种 EfficiencyClass）时单独筛选性能核，传统全大核直接复用 _Total
+        if len(eff_classes) <= 1:
+            return []
+
+        max_eff = max(eff_classes)
+        pcore_instances: list[str] = []
+        for eff, insts in cores:
+            if eff == max_eff:
+                pcore_instances.extend(insts)
+        return pcore_instances
+    except Exception as exc:
+        logger.debug("检测 P-Core 处理器拓扑失败，将回退全核 _Total: %s", exc)
+        return []
+
+
 class PdhCpuReader:
-    """通过 ctypes 直调 pdh.dll 英文不变计数器，实时获取 CPU 睿频频率与占用率。"""
+    """通过 ctypes 直调 pdh.dll 英文不变计数器，实时获取 CPU 睿频频率（支持全核与 P-Core 性能核平均）与占用率。"""
 
     def __init__(self) -> None:
         self._pdh: Any = None
@@ -158,6 +242,7 @@ class PdhCpuReader:
         self._c_perf_pct = ctypes.c_void_p()
         self._c_util_pct = ctypes.c_void_p()
         self._c_time_pct = ctypes.c_void_p()
+        self._pcore_counters: list[tuple[ctypes.c_void_p, ctypes.c_void_p]] = []
         self._ready = False
         self._primed = False
         self._init()
@@ -197,13 +282,33 @@ class PdhCpuReader:
             pdh.PdhAddEnglishCounterW(
                 query, r"\Processor(_Total)\% Processor Time", 0, ctypes.byref(self._c_time_pct)
             )
+
+            # 混合架构下额外挂载 P-Core 逻辑核频率计数器（同一次 PdhCollectQueryData 一并采样，开销极低）
+            pcore_instances = _detect_pcore_pdh_instances()
+            pcore_counters: list[tuple[ctypes.c_void_p, ctypes.c_void_p]] = []
+            for inst in pcore_instances:
+                c_bf = ctypes.c_void_p()
+                c_pp = ctypes.c_void_p()
+                s1 = pdh.PdhAddEnglishCounterW(
+                    query, rf"\Processor Information({inst})\Processor Frequency", 0, ctypes.byref(c_bf)
+                )
+                s2 = pdh.PdhAddEnglishCounterW(
+                    query, rf"\Processor Information({inst})\% Processor Performance", 0, ctypes.byref(c_pp)
+                )
+                if s1 == 0 and s2 == 0:
+                    pcore_counters.append((c_bf, c_pp))
+            self._pcore_counters = pcore_counters
+
             # 首次采样预热（PDH 差值类计数器需采样两次后才出有效值）
             pdh.PdhCollectQueryData(query)
 
             self._pdh = pdh
             self._query = query
             self._ready = True
-            logger.info("PDH CPU 频率与占用计数器初始化成功")
+            if self._pcore_counters:
+                logger.info("PDH CPU 频率与占用计数器初始化成功（已识别 %d 个 P-Core 逻辑处理器）", len(self._pcore_counters))
+            else:
+                logger.info("PDH CPU 频率与占用计数器初始化成功")
         except Exception as exc:
             logger.warning("PDH 初始化失败: %s", exc)
 
@@ -219,8 +324,12 @@ class PdhCpuReader:
             return float(val.union.doubleValue)
         return None
 
-    def read(self) -> tuple[int | None, int | None]:
-        """返回 `(cpu_freq_mhz, cpu_load_pct)`。"""
+    def read(self, pcore_only: bool = False) -> tuple[int | None, int | None]:
+        """返回 `(cpu_freq_mhz, cpu_load_pct)`。
+
+        当 `pcore_only=True` 且本机为混合大小核架构时，仅对 P-Core（性能核）逻辑处理器的实时动态频率求均值，
+        避免被低频 E-Core（能效核）拉低；非混合架构或读取异常时自动回退至 `_Total`。
+        """
         if not self._ready or not self._pdh:
             return None, None
         try:
@@ -236,7 +345,20 @@ class PdhCpuReader:
             time_pct = self._get_double(self._c_time_pct)
 
             freq_mhz: int | None = None
-            if base_mhz is not None and base_mhz > 100:
+            if pcore_only and self._pcore_counters:
+                pcore_freqs: list[float] = []
+                for c_bf, c_pp in self._pcore_counters:
+                    bf = self._get_double(c_bf)
+                    pp = self._get_double(c_pp)
+                    if bf is not None and bf > 100:
+                        if pp is not None and pp > 5:
+                            pcore_freqs.append(bf * pp / 100.0)
+                        else:
+                            pcore_freqs.append(bf)
+                if pcore_freqs:
+                    freq_mhz = int(round(sum(pcore_freqs) / len(pcore_freqs)))
+
+            if freq_mhz is None and base_mhz is not None and base_mhz > 100:
                 if perf_pct is not None and perf_pct > 5:
                     freq_mhz = int(round(base_mhz * perf_pct / 100.0))
                 else:
@@ -533,13 +655,13 @@ class SystemSensors:
         poll_interval_ms: int = 1000,
         enable_lhm_helper: bool = True,
         cpu_temp_mode: str = "core_average",
-        cpu_freq_source: str = "pdh",
+        cpu_freq_source: str = "pdh_pcore",
     ) -> None:
         self._nvml = NvmlReader()
         self._pdh = PdhCpuReader()
         self._lhm = LhmHelperClient(interval_ms=poll_interval_ms)
         self._cpu_temp_mode = cpu_temp_mode if cpu_temp_mode in ("core_average", "package", "core_max") else "core_average"
-        self._cpu_freq_source = cpu_freq_source if cpu_freq_source in ("pdh", "lhm_max") else "pdh"
+        self._cpu_freq_source = cpu_freq_source if cpu_freq_source in CPU_FREQ_SOURCES else "pdh_pcore"
         if enable_lhm_helper and self._lhm.available:
             self._lhm.start()
 
@@ -560,7 +682,7 @@ class SystemSensors:
             self._cpu_temp_mode = mode
 
     def set_cpu_freq_source(self, source: str) -> None:
-        if source in ("pdh", "lhm_max"):
+        if source in CPU_FREQ_SOURCES:
             self._cpu_freq_source = source
 
     def set_poll_interval_ms(self, interval_ms: int) -> None:
@@ -602,7 +724,7 @@ class SystemSensors:
 
     def read(self) -> SensorSnapshot:
         """采集当前 CPU/GPU 实时指标快照。"""
-        cpu_freq, cpu_load = self._pdh.read()
+        cpu_freq, cpu_load = self._pdh.read(pcore_only=(self._cpu_freq_source == "pdh_pcore"))
         gpu_temp, gpu_load = self._nvml.read()
         gpu_src = "nvml" if (gpu_temp is not None or gpu_load is not None) else "none"
 

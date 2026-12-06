@@ -209,8 +209,8 @@ class DashboardStreamer:
         self._notify()
 
     def set_cpu_freq_source(self, source: str) -> None:
-        """实时切换 CPU 频率采集来源（PDH 动态频率 / LHM 单核最高睿频）。"""
-        if source not in ("pdh", "lhm_max"):
+        """实时切换 CPU 频率采集来源（P-Core 性能核平均 / PDH 全核动态频率 / LHM 单核最高睿频）。"""
+        if source not in ("pdh_pcore", "pdh", "lhm_max"):
             return
         with self._lock:
             self._cfg.cpu_freq_source = source

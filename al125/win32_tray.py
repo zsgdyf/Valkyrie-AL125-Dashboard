@@ -106,6 +106,7 @@ IDM_REFRESH_20 = 1032
 IDM_TEMP_CORE_AVG = 1040
 IDM_TEMP_PACKAGE = 1041
 IDM_TEMP_CORE_MAX = 1042
+IDM_FREQ_PDH_PCORE = 1044
 IDM_FREQ_PDH = 1045
 IDM_FREQ_LHM_MAX = 1046
 IDM_TOGGLE_DASHBOARD = 1049
@@ -135,7 +136,8 @@ _TEMP_MODE_CMD_MAP: dict[int, tuple[str, str]] = {
     IDM_TEMP_CORE_MAX: ("core_max", "最高核心温度 (Core Max)"),
 }
 _FREQ_SRC_CMD_MAP: dict[int, tuple[str, str]] = {
-    IDM_FREQ_PDH: ("pdh", "系统动态频率 (PDH)"),
+    IDM_FREQ_PDH_PCORE: ("pdh_pcore", "性能核平均频率 (P-Core)"),
+    IDM_FREQ_PDH: ("pdh", "全核动态频率 (PDH)"),
     IDM_FREQ_LHM_MAX: ("lhm_max", "单核最高睿频 (LHM)"),
 }
 
@@ -741,10 +743,16 @@ class TrayWatcherApp:
             attach_submenu(hmenu_monitor, hmenu_temp, "CPU 温度点位")
 
             hmenu_freq = make_submenu()
-            user32.AppendMenuW(hmenu_freq, MF_STRING, IDM_FREQ_PDH, "系统动态频率（PDH）")
+            user32.AppendMenuW(hmenu_freq, MF_STRING, IDM_FREQ_PDH_PCORE, "性能核平均（P-Core 推荐）")
+            user32.AppendMenuW(hmenu_freq, MF_STRING, IDM_FREQ_PDH, "全核动态频率（PDH）")
             user32.AppendMenuW(hmenu_freq, MF_STRING, IDM_FREQ_LHM_MAX, "单核最高睿频（LHM）")
-            active_freq_id = IDM_FREQ_LHM_MAX if self._cfg.cpu_freq_source == "lhm_max" else IDM_FREQ_PDH
-            user32.CheckMenuRadioItem(hmenu_freq, IDM_FREQ_PDH, IDM_FREQ_LHM_MAX, active_freq_id, MF_BYCOMMAND)
+            freq_to_id = {
+                "pdh_pcore": IDM_FREQ_PDH_PCORE,
+                "pdh": IDM_FREQ_PDH,
+                "lhm_max": IDM_FREQ_LHM_MAX,
+            }
+            active_freq_id = freq_to_id.get(self._cfg.cpu_freq_source, IDM_FREQ_PDH_PCORE)
+            user32.CheckMenuRadioItem(hmenu_freq, IDM_FREQ_PDH_PCORE, IDM_FREQ_LHM_MAX, active_freq_id, MF_BYCOMMAND)
             attach_submenu(hmenu_monitor, hmenu_freq, "CPU 频率来源")
 
             user32.AppendMenuW(hmenu_monitor, MF_SEPARATOR, 0, None)
