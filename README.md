@@ -149,6 +149,7 @@ python .\al125_auto_sleep.pyw --uninstall-autostart  # 移除当前用户开机�
 - `dashboard_bg_image`（默认 `""`）：自定义 240×240 背景底图路径（留空为黑金深炭底色）。
 - `dashboard_hot_temp`（默认 `80`）：温度数字切换告警红橙色的阈值（°C）。
 - `cpu_temp_mode`（默认 `"core_average"`）：CPU 温度传感器点位偏好，可选 `"core_average"`（全部物理核心平均，贴近游戏加加）、`"package"`（封装峰值热点）或 `"core_max"`（核心最高温），支持在托盘右键菜单一键实时切换。
+- `cpu_freq_source`（默认 `"pdh"`）：CPU 频率采集来源，可选 `"pdh"`（Windows 实时动态频率，与任务管理器一致）或 `"lhm_max"`（单核最高睿频）。
 - `wake_resume_dashboard_delay_sec`（默认 `2.0`）：S3 唤醒后自动冷启动重连推流的延迟秒数。
 
 ## 致谢 (Acknowledgments)

@@ -129,6 +129,7 @@ class DashboardStreamer:
                     poll_interval_ms=interval_ms,
                     enable_lhm_helper=self._cfg.enable_lhm_helper,
                     cpu_temp_mode=self._cfg.cpu_temp_mode,
+                    cpu_freq_source=self._cfg.cpu_freq_source,
                 )
             self._thread = threading.Thread(
                 target=self._loop,

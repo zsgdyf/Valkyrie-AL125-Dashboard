@@ -141,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         sensors = SystemSensors(
             enable_lhm_helper=cfg.enable_lhm_helper,
             cpu_temp_mode=cfg.cpu_temp_mode,
+            cpu_freq_source=cfg.cpu_freq_source,
         )
         try:
             if cfg.enable_lhm_helper and sensors.lhm_helper_available:
@@ -161,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         sensors = SystemSensors(
             enable_lhm_helper=cfg.enable_lhm_helper,
             cpu_temp_mode=cfg.cpu_temp_mode,
+            cpu_freq_source=cfg.cpu_freq_source,
         )
         try:
             if cfg.enable_lhm_helper and sensors.lhm_helper_available:
@@ -183,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         sensors = SystemSensors(
             enable_lhm_helper=cfg.enable_lhm_helper,
             cpu_temp_mode=cfg.cpu_temp_mode,
+            cpu_freq_source=cfg.cpu_freq_source,
         )
         renderer = ValkyrieDashboardRenderer(
             background_image=cfg.dashboard_bg_image or None,

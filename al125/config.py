@@ -84,6 +84,8 @@ class AppConfig:
     enable_lhm_helper: bool = True
     # CPU 温度传感器点位偏好："core_average"（核心平均，贴近游戏加加）| "package"（封装热点）| "core_max"（最高核心）
     cpu_temp_mode: str = "core_average"
+    # CPU 频率来源："pdh"（Windows 实时动态频率，默认，与任务管理器一致）| "lhm_max"（LHM 单核最高睿频）
+    cpu_freq_source: str = "pdh"
     # S3 唤醒后等待 USB 枚举稳定再自动冷启动重连推流的延迟（秒）
     wake_resume_dashboard_delay_sec: float = 2.0
 
@@ -130,6 +132,8 @@ class AppConfig:
             cfg.mythcool_hide_mode = "hide"
         if cfg.cpu_temp_mode not in ("core_average", "package", "core_max"):
             cfg.cpu_temp_mode = "core_average"
+        if cfg.cpu_freq_source not in ("pdh", "lhm_max"):
+            cfg.cpu_freq_source = "pdh"
         cfg.restart_mythcool_on_wake = (cfg.mythcool_wake_action == "restart")
         return cfg
 

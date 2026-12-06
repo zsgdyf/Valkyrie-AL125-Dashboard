@@ -504,11 +504,13 @@ class SystemSensors:
         poll_interval_ms: int = 1000,
         enable_lhm_helper: bool = True,
         cpu_temp_mode: str = "core_average",
+        cpu_freq_source: str = "pdh",
     ) -> None:
         self._nvml = NvmlReader()
         self._pdh = PdhCpuReader()
         self._lhm = LhmHelperClient(interval_ms=poll_interval_ms)
         self._cpu_temp_mode = cpu_temp_mode if cpu_temp_mode in ("core_average", "package", "core_max") else "core_average"
+        self._cpu_freq_source = cpu_freq_source if cpu_freq_source in ("pdh", "lhm_max") else "pdh"
         if enable_lhm_helper and self._lhm.available:
             self._lhm.start()
 
@@ -562,10 +564,11 @@ class SystemSensors:
         lhm_data = self._lhm.get_reading()
         if lhm_data is not None:
             cpu_temp, cpu_temp_src = self._pick_lhm_cpu_temp(lhm_data)
-            # 如果 LHM 读到更高精度的实时大核频率，在 PDH 无值或偏好核心频率时使用
+            # 默认保留 PDH 实时动态频率（避免 Intel 多核取 Max 长期钉死在最高睿频），仅在 PDH 无值或显式选 lhm_max 时采用 LHM 频率
             raw_clk = lhm_data.get("cpu_freq_mhz")
             if isinstance(raw_clk, (int, float)) and raw_clk > 200:
-                cpu_freq = int(round(raw_clk))
+                if self._cpu_freq_source == "lhm_max" or cpu_freq is None:
+                    cpu_freq = int(round(raw_clk))
             if cpu_load is None:
                 raw_ld = lhm_data.get("cpu_load")
                 if isinstance(raw_ld, (int, float)):
