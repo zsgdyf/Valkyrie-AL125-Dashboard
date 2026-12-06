@@ -1,15 +1,20 @@
-"""Windows 当前用户（普通权限）开机自启管理模块。
+"""Windows 开机自启管理模块（兼容当前用户注册表与最高权限计划任务）。
 
-通过注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 写入 pythonw.exe 静默启动项，
-无需管理员权限即可在托盘菜单中随时切换。
+- 普通权限模式：通过注册表 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 写入静默启动项，
+  无需管理员权限即可在托盘菜单中随时切换。
+- 推荐提权模式：通过 install_elevated_autostart.ps1 注册登录计划任务 Valkyrie_AL125_Dashboard，
+  模块可自动识别该计划任务状态，防止托盘重复写入注册表造成双自启冲突。
 """
 
 from __future__ import annotations
 
+import csv
 import logging
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import time
 import winreg
 
 from .config import PROJECT_ROOT
@@ -18,7 +23,11 @@ logger = logging.getLogger(__name__)
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "ValkyrieAL125AutoSleep"
+ELEVATED_TASK_NAME = "Valkyrie_AL125_Dashboard"
 ENTRY_SCRIPT = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else (PROJECT_ROOT / "al125_auto_sleep.pyw")
+
+_TASK_CACHE_TS: float = 0.0
+_TASK_CACHE_VAL: bool = False
 
 
 def find_pythonw_executable() -> Path:
@@ -96,3 +105,62 @@ def set_autostart(enabled: bool, script_path: Path = ENTRY_SCRIPT) -> bool:
         return True
     disable_autostart()
     return False
+
+
+def is_scheduled_task_enabled(
+    task_name: str = ELEVATED_TASK_NAME,
+    cache_ttl_sec: float = 30.0,
+    force_refresh: bool = False,
+) -> bool:
+    """无黑框查询推荐的最高权限登录计划任务是否已注册且处于启用状态。"""
+    global _TASK_CACHE_TS, _TASK_CACHE_VAL
+
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and task_name == ELEVATED_TASK_NAME
+        and _TASK_CACHE_TS > 0.0
+        and (now - _TASK_CACHE_TS) < cache_ttl_sec
+    ):
+        return _TASK_CACHE_VAL
+
+    enabled = False
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/Query", "/TN", task_name, "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="mbcs",
+            errors="ignore",
+            timeout=2.0,
+            creationflags=creation_flags,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            # CSV 格式通常为: "\Valkyrie_AL125_Dashboard","N/A","Running"
+            rows = list(csv.reader(proc.stdout.strip().splitlines()))
+            if rows and rows[0]:
+                status = rows[0][-1].strip().lower()
+                enabled = status not in ("disabled", "已禁用")
+            else:
+                enabled = True
+    except Exception as exc:
+        logger.debug("查询开机计划任务 %s 状态失败: %s", task_name, exc)
+        enabled = False
+
+    if task_name == ELEVATED_TASK_NAME:
+        _TASK_CACHE_TS = now
+        _TASK_CACHE_VAL = enabled
+    return enabled
+
+
+def get_autostart_mode(
+    script_path: Path = ENTRY_SCRIPT,
+    force_refresh: bool = False,
+) -> str:
+    """返回当前生效的自启模式：'scheduled_task' | 'registry' | 'none'。"""
+    if is_scheduled_task_enabled(force_refresh=force_refresh):
+        return "scheduled_task"
+    if is_autostart_enabled(script_path):
+        return "registry"
+    return "none"

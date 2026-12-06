@@ -208,6 +208,73 @@ class DashboardStreamer:
         self._wake_event.set()
         self._notify()
 
+    def set_cpu_freq_source(self, source: str) -> None:
+        """实时切换 CPU 频率采集来源（PDH 动态频率 / LHM 单核最高睿频）。"""
+        if source not in ("pdh", "lhm_max"):
+            return
+        with self._lock:
+            self._cfg.cpu_freq_source = source
+            if self._sensors is not None:
+                self._sensors.set_cpu_freq_source(source)
+        self._wake_event.set()
+        self._notify()
+
+    def set_orientation(self, rotation: int, flip_h: bool, flip_v: bool) -> None:
+        """实时更新画面旋转角度与镜像状态，并立即触发重绘推帧。"""
+        rot = int(rotation) % 360
+        if rot not in (0, 90, 180, 270):
+            rot = 0
+        with self._lock:
+            self._cfg.dashboard_rotation = rot
+            self._cfg.dashboard_flip_h = bool(flip_h)
+            self._cfg.dashboard_flip_v = bool(flip_v)
+            self._display.set_orientation(rotation=rot, flip_h=flip_h, flip_v=flip_v)
+        self._wake_event.set()
+        self._notify()
+
+    def set_refresh_sec(self, refresh_sec: float) -> None:
+        """实时更新推流刷新间隔（安全下限 0.25s），并同步调整 LHM 采样周期。"""
+        sec = max(0.25, float(refresh_sec))
+        with self._lock:
+            self._cfg.dashboard_refresh_sec = sec
+            if self._sensors is not None:
+                self._sensors.set_poll_interval_ms(int(max(300, sec * 1000)))
+        self._wake_event.set()
+        self._notify()
+
+    def apply_config(self, new_cfg: AppConfig) -> None:
+        """热应用从 config.json 重新加载的配置，原地同步所有模块引用并立即刷新画面。"""
+        with self._lock:
+            old_enabled = self._enabled
+            # 原地更新共享 AppConfig 实例，使 Controller / Streamer / Tray 同步感知最新配置
+            self._cfg.__dict__.update(new_cfg.__dict__)
+            rot = int(self._cfg.dashboard_rotation) % 360
+            if rot not in (0, 90, 180, 270):
+                rot = 0
+                self._cfg.dashboard_rotation = 0
+            self._display.set_orientation(
+                rotation=rot,
+                flip_h=self._cfg.dashboard_flip_h,
+                flip_v=self._cfg.dashboard_flip_v,
+            )
+            self._renderer.update_style(
+                background_image=self._cfg.dashboard_bg_image or None,
+                hot_temp_threshold=self._cfg.dashboard_hot_temp,
+            )
+            if self._sensors is not None:
+                self._sensors.set_cpu_temp_mode(self._cfg.cpu_temp_mode)
+                self._sensors.set_cpu_freq_source(self._cfg.cpu_freq_source)
+                self._sensors.set_poll_interval_ms(int(max(300, self._cfg.dashboard_refresh_sec * 1000)))
+                self._sensors.set_lhm_enabled(self._cfg.enable_lhm_helper)
+
+            target_enabled = bool(self._cfg.dashboard_enabled)
+
+        if target_enabled != old_enabled:
+            self.set_enabled(target_enabled)
+        else:
+            self._wake_event.set()
+            self._notify()
+
     def request_reconnect(self) -> None:
         """立即触发一次冷启动重连并刷新画面。"""
         with self._lock:

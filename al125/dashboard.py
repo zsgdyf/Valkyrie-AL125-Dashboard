@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import math
 from pathlib import Path
+import threading
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -248,6 +249,7 @@ class ValkyrieDashboardRenderer:
         self.height = height
         self.hot_temp_threshold = hot_temp_threshold
         self._bg_path = str(background_image).strip() if background_image else ""
+        self._lock = threading.RLock()
 
         # 加载 2x 坐标系下的锐利大字号字体（适配 1.54 寸 240x240 远看高可读性）
         self._f_cpu_temp = _load_font(NUM_FONT_CANDIDATES, 102)
@@ -304,9 +306,25 @@ class ValkyrieDashboardRenderer:
 
         return canvas
 
+    def update_style(
+        self,
+        background_image: str | Path | None = None,
+        hot_temp_threshold: int | None = None,
+    ) -> None:
+        """热更新背景图路径与高温告警阈值（仅在背景图变化时重建静态底板）。"""
+        new_bg = str(background_image).strip() if background_image else ""
+        with self._lock:
+            if hot_temp_threshold is not None:
+                self.hot_temp_threshold = int(hot_temp_threshold)
+            if new_bg != self._bg_path:
+                self._bg_path = new_bg
+                self._base_canvas = self._build_static_base()
+
     def render(self, snap: SensorSnapshot) -> Image.Image:
         """将实时传感器快照渲染为 240x240 PIL.Image。"""
-        canvas = self._base_canvas.copy()
+        with self._lock:
+            canvas = self._base_canvas.copy()
+            hot_threshold = self.hot_temp_threshold
         draw = ImageDraw.Draw(canvas)
 
         # ---- 左上：CPU 频率 (如 "4688 MHz") ----
@@ -327,14 +345,14 @@ class ValkyrieDashboardRenderer:
 
         # ---- 中央 C 位：CPU 温度 (如 "42°C") ----
         cpu_t_txt = f"{snap.cpu_temp_c}°C" if snap.cpu_temp_c is not None else "--°C"
-        cpu_t_col = _temp_color(snap.cpu_temp_c, self.hot_temp_threshold, bright=True)
+        cpu_t_col = _temp_color(snap.cpu_temp_c, hot_threshold, bright=True)
         # 微弱双层阴影提升 IPS 屏幕数字立体感
         draw.text((242, 245), cpu_t_txt, fill=(10, 10, 12), font=self._f_cpu_temp, anchor="mm")
         draw.text((240, 242), cpu_t_txt, fill=cpu_t_col, font=self._f_cpu_temp, anchor="mm")
 
         # ---- 左下：GPU 温度 (如 "37°C" + 火焰图标) ----
         gpu_t_txt = f"{snap.gpu_temp_c}°C" if snap.gpu_temp_c is not None else "--°C"
-        gpu_t_col = _temp_color(snap.gpu_temp_c, self.hot_temp_threshold, bright=False)
+        gpu_t_col = _temp_color(snap.gpu_temp_c, hot_threshold, bright=False)
         draw.text((156, 418), gpu_t_txt, fill=gpu_t_col, font=self._f_card_num, anchor="rm")
         _draw_gpu_fan_icon(draw, 188, 416, color=gpu_t_col)
 

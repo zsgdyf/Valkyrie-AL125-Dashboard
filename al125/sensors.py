@@ -279,6 +279,7 @@ class LhmHelperClient:
         self._latest: dict[str, Any] = {}
         self._latest_ts: float = 0.0
         self._last_error: str = ""
+        self._restart_requested: bool = False
 
     @property
     def available(self) -> bool:
@@ -366,8 +367,36 @@ class LhmHelperClient:
                             pass
 
             if not self._stop_event.is_set():
+                with self._lock:
+                    fast_restart = self._restart_requested
+                    self._restart_requested = False
+                if fast_restart:
+                    backoff = 2.0
+                    continue
                 self._stop_event.wait(timeout=backoff)
                 backoff = min(30.0, backoff * 2.0)
+
+    def set_interval_ms(self, interval_ms: int) -> None:
+        """动态更新 LHM 助手采样间隔；若正在运行则平滑重启子进程使新间隔生效。"""
+        new_interval = max(300, int(interval_ms))
+        proc_to_restart: subprocess.Popen[str] | None = None
+        with self._lock:
+            if new_interval == self._interval_ms:
+                return
+            self._interval_ms = new_interval
+            if self._proc is not None and not self._stop_event.is_set():
+                self._restart_requested = True
+                proc_to_restart = self._proc
+        if proc_to_restart is not None:
+            try:
+                if proc_to_restart.stdin:
+                    proc_to_restart.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc_to_restart.terminate()
+            except Exception:
+                pass
 
     def get_reading(self, max_age_sec: float = 5.0) -> dict[str, Any] | None:
         with self._lock:
@@ -522,9 +551,29 @@ class SystemSensors:
     def cpu_temp_mode(self) -> str:
         return self._cpu_temp_mode
 
+    @property
+    def cpu_freq_source(self) -> str:
+        return self._cpu_freq_source
+
     def set_cpu_temp_mode(self, mode: str) -> None:
         if mode in ("core_average", "package", "core_max"):
             self._cpu_temp_mode = mode
+
+    def set_cpu_freq_source(self, source: str) -> None:
+        if source in ("pdh", "lhm_max"):
+            self._cpu_freq_source = source
+
+    def set_poll_interval_ms(self, interval_ms: int) -> None:
+        """动态调整后台 LHM 助手的采样间隔。"""
+        self._lhm.set_interval_ms(interval_ms)
+
+    def set_lhm_enabled(self, enabled: bool) -> None:
+        """动态启用或停用内嵌 LHM 传感器助手。"""
+        if enabled:
+            if self._lhm.available:
+                self._lhm.start()
+        else:
+            self._lhm.stop()
 
     def _pick_lhm_cpu_temp(self, lhm_data: dict[str, Any]) -> tuple[int | None, str]:
         """按用户偏好点位从 LHM 快照中挑选 CPU 温度并自动回退。"""

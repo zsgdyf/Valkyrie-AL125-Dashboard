@@ -25,7 +25,7 @@ import sys
 import time
 
 from al125 import __version__
-from al125.autostart import disable_autostart, enable_autostart, is_autostart_enabled
+from al125.autostart import disable_autostart, enable_autostart, get_autostart_mode
 from al125.config import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_LOG_FILE,
@@ -235,7 +235,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"开源 LHM 温度助手：{'已部署' if DEFAULT_LHM_HELPER.exists() else '未部署（运行 tools\\setup_lhm_sensor.ps1）'}")
         print(f"Myth.Cool 运行中：{'是（注意：会占用 MI_03 画面通道）' if is_mythcool_running() else '否（MI_03 通道空闲）'}")
         print(f"Myth.Cool 路径：{myth_path or '未找到'}")
-        print(f"开机自动启动（当前用户）：{'开启' if is_autostart_enabled() else '关闭'}")
+        autostart_mode = get_autostart_mode(force_refresh=True)
+        autostart_text = {
+            "scheduled_task": "开启（最高权限计划任务）",
+            "registry": "开启（当前用户注册表）",
+            "none": "关闭",
+        }[autostart_mode]
+        print(f"开机自动启动：{autostart_text}")
         print(f"配置文件：{DEFAULT_CONFIG_PATH}")
         print(f"日志文件：{DEFAULT_LOG_FILE}")
         return 0
