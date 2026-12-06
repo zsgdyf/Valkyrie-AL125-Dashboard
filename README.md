@@ -40,6 +40,7 @@
 ```text
 Valkyrie_AL125_CloseScreen/
 ├── .github/workflows/release.yml # GitHub Actions 推送 v* 标签自动打包并发布 Release
+├── AGENTS.md                     # 面向 AI 编程助手的仓库架构与硬件防死机红线规范
 ├── al125_auto_sleep.pyw          # 主入口（后台托盘常驻 + 命令行调试工具）
 ├── requirements.txt              # Python 依赖清单（hidapi / pyusb / Pillow / numpy）
 ├── assets/                       # README 仪表盘渲染效果图
@@ -88,7 +89,7 @@ Valkyrie_AL125_CloseScreen/
 python -m pip install -r .\requirements.txt
 ```
 
-### 2. 部署开源 CPU 温度采集助手（推荐）
+#### 2. 部署开源 CPU 温度采集助手（推荐）
 
 由于 Windows 不允许普通进程直接读取 Intel/AMD CPU 封装温度 MSR 寄存器，执行以下脚本即可自动下载 `LibreHardwareMonitor v0.9.6`、编译极简采集助手，并拉起微软签名开源驱动 **PawnIO** 安装程序（仅需安装一次）：
 
@@ -98,7 +99,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\setup_lhm_sensor.ps1 -InstallPa
 
 > 若你平时已常驻 **AIDA64**（需在设置中开启“共享内存”）、**HWiNFO64**（开启 Shared Memory）或 **Core Temp**，不安装 PawnIO 也可自动读取其共享内存中的实时 CPU 温度。
 
-### 3. 退出官方 `Myth.Cool` 并启动后台常驻服务
+#### 3. 退出官方 `Myth.Cool` 并启动后台常驻服务
 
 请先完全退出官方 `Myth.Cool`（并取消其开机自启）。
 
@@ -125,7 +126,7 @@ powershell -ExecutionPolicy Bypass -File .\install_autostart.ps1
 powershell -ExecutionPolicy Bypass -File .\uninstall_autostart.ps1
 ```
 
-### 4. 命令行调试子命令
+#### 4. 命令行调试子命令
 
 ```powershell
 python .\al125_auto_sleep.pyw --status               # 查看设备、仪表盘、LHM 助手与自启状态
@@ -151,6 +152,159 @@ python .\al125_auto_sleep.pyw --uninstall-autostart  # 移除当前用户开机�
 - `cpu_temp_mode`（默认 `"core_average"`）：CPU 温度传感器点位偏好，可选 `"core_average"`（全部物理核心平均，贴近游戏加加）、`"package"`（封装峰值热点）或 `"core_max"`（核心最高温），支持在托盘右键菜单一键实时切换。
 - `cpu_freq_source`（默认 `"pdh"`）：CPU 频率采集来源，可选 `"pdh"`（Windows 实时动态频率，与任务管理器一致）或 `"lhm_max"`（单核最高睿频）。
 - `wake_resume_dashboard_delay_sec`（默认 `2.0`）：S3 唤醒后自动冷启动重连推流的延迟秒数。
+
+---
+
+## 技术原理剖析
+
+整套程序本质是一条每秒运转一次的超轻量级流水线（单帧耗时约 **5–10 ms**，稳态内存仅约 **30 MB**）：
+
+```text
+[1. 采集硬件数据] ──▶ [2. 2× 超采样绘制画面] ──▶ [3. 转 UYVY422 像素流] ──▶ [4. USB 双通道推流]
+  (al125/sensors.py)      (al125/dashboard.py)     (al125/ms9132_display.py)   (MI_00 HID + MI_03 Bulk)
+```
+
+### 1. 怎么把图片推送到屏幕？（MS9132 USB 双通道协议）
+AL125 屏幕搭载 **宏晶微 MS9132**（`VID=0x345F, PID=0x9132`）USB 显示桥接芯片，通过主板 USB 2.0 9 针接口向 Windows 暴露两条分工不同的通道：
+- **控制通道 `MI_00`（HID）** — [al125/hid_controller.py](./al125/hid_controller.py)
+  走 Windows 原生免驱 HID 接口收发 9 字节 Feature Report（`0x00` + 8 字节载荷）。冷启动或 S3 唤醒后需按顺序发送 **76 条初始化指令**（加载面板 Gamma 曲线、设置 `A6 01` 像素格式 `0x22` 与 `A6 02` 视频模式 `VIC=156`、开启显存冻结 `mem freeze`），同时开关屏（`A6 05` / `A6 07`）也共用此通道并在同一把线程锁下串行执行，避免冲突。
+- **画面通道 `MI_03`（`MS USB Display`，Bulk OUT 端点 `0x04`）** — [al125/ms9132_display.py](./al125/ms9132_display.py)
+  官方驱动底层本身即基于 `libusb0.sys`（`libusb-win32`），退出官方软件后可用 `pyusb` 直接接管，免 Zadig 换驱动。每帧通过 `NumPy` 向量化将 RGB 转为 **BT.601 studio swing YUV 4:2:2（UYVY，`U Y0 V Y1`，2 字节/像素）**，封装为固定 **115,216 字节** 写入端点 `0x04`：
+  - `8 字节帧头`：`FF 00 00 00 00 0F 00 F0`（`width/16=0x0F`，`height=240=0x00F0`）
+  - `115,200 字节像素`：`240 × 240 × 2` 字节 UYVY
+  - `8 字节帧尾`：`FF C0 00 00 00 00 00 00`
+- **首帧解冻与保活**：推完第 1 帧后必须立刻向 `MI_00` 发送 4 条 `POST_FRAME_SEQUENCE` 关闭 `mem freeze` 并打开视频输出，屏幕才会从默认 Logo 切换到自定义画面；之后每推 30 帧补发一条 `B5 00 32` 保活心跳。
+
+### 2. 怎么超轻量获取系统信息？（三路原生采集）
+为彻底摆脱庞大的 Electron 与第三方常驻监控软件，[al125/sensors.py](./al125/sensors.py) 采用三路极低开销方案：
+- **GPU 温度 / 占用**：`ctypes` 直调 NVIDIA 驱动自带的 `nvml.dll`，免管理员、零子进程、耗时 <1 ms。
+- **CPU 实时频率 / 占用**：`ctypes` 直调 Windows `pdh.dll` 英文不变性能计数器（`\Processor Information(_Total)\Processor Frequency × % Processor Performance` 及 `% Processor Time`），与任务管理器一致且免管理员。
+- **CPU 真实温度**：Intel/AMD CPU 片内温度位于 **MSR 特权寄存器**，普通进程无法直读。项目内置仅约 260 行 C# 的极简采集助手 [tools/sensor_helper.cs](./tools/sensor_helper.cs)，调用开源 `LibreHardwareMonitorLib` 与微软 WHQL 签名的开源内核驱动 **PawnIO**（仅开启 CPU 传感器，内存 <10 MB），每秒通过管道向 Python 同步输出 `cpu_temp_package`（封装热点）与 `cpu_temp_core_avg`（核心平均），支持托盘一键无缝切换；同时免费自动兼容读取 AIDA64 / HWiNFO64 / Core Temp 共享内存。
+
+### 3. 仪表盘图片是怎么生成的？（2× 超采样 + 静态底板缓存）
+[al125/dashboard.py](./al125/dashboard.py) 纯代码使用 **Pillow (`PIL`)** 绘制，零浏览器/Web 引擎开销：
+- **2× 超采样抗锯齿**：所有几何图形与字体均在 `480×480`（2 倍画布）上绘制，最后用 `LANCZOS` 滤波缩放到 `240×240`，斜切边、双翼徽标和圆环边缘极其锐利。
+- **静态底板预渲染缓存**：启动时将背景、4 个切角卡片、斑马斜纹、翼标及固定文字预渲染缓存为 `_base_canvas`；每秒刷新时只需浅拷贝底板并重绘 5 个动态数字和 2 个动态圆环，单帧渲染仅需 ~3.7 ms。
+
+---
+
+## ⚠️ 硬件安全与防死机/防损坏警示（二开必读）
+
+> [!CAUTION]
+> **1. 严禁对 MS9132 调用 `usb.core.Device.reset()`（USB 总线复位）！**
+> MS9132 固件收到 USB Bus Reset 后会**直接假死锁死**，设备管理器中变成「未知 USB 设备（设备描述符请求失败）/`USB\VID_0000&PID_0005`」，且**拔插数据线、整机断电往往都无法恢复**。
+> - **代码规范**：释放或重连 `MI_03` 时只允许使用 `usb.util.dispose_resources(dev)`（见 `al125/ms9132_display.py`）。
+> - **万一误触后的救砖方法**：用管理员 PowerShell 查找并重启报错设备的父级 USB 集线器：
+>   ```powershell
+>   pnputil /restart-device "USB\VID_0000&PID_0005\你的设备实例ID"
+>   ```
+
+> [!CAUTION]
+> **2. 严禁盲猜并写入未验证的 `B6` XDATA 寄存器或尝试任何固件擦写指令！**
+> `B5` 指令为只读探测，而 `B6` 指令会直接修改芯片内部 XDATA 寄存器。随意写入未知地址可能导致背光锁死、异常发热甚至损坏配置。除非明确知道寄存器含义并用 `tools/gpio_probe.py` 做好原始值备份，否则不要往 `config.json` 的 `gpio_off_writes` 或 HID 序列里乱填字节。
+
+> [!WARNING]
+> **3. 严禁随意改动核心视频协议参数（`0x22` / `VIC=156` / 帧头格式）**
+> - **像素格式码固定为 `0x22`（UYVY422）**：改成 `0x11`（RGB888）会导致固件按 720 字节/行错位解析，屏幕出现横向重复 3 次且下半截黑屏的花屏现象。
+> - **240×240 面板的 `VIC` 固定为 `156`**：`VIC` 是面板内部时序编号而非分辨率本身，填错会导致持续黑屏或异常频闪（仅更换其他尺寸 MS9132 面板时才需按官方 `WinUsbDisplay` UTF-16 LE 日志核对新的 `VIC`）。
+> - **帧头中仅 `x` 和 `width` 除以 16，`height` 为真实像素数（`240 = 0x00F0`）**，写错会导致画面只显示顶部一小条。
+
+> [!WARNING]
+> **4. 其他常见致黑屏/失联操作避坑**
+> - **禁止双进程同时推流**：推流前务必彻底退出官方 `Myth.Cool`，也不要绕过单实例锁同时跑两个推流程序，否则会互相踢掉 `MI_03` 句柄导致画面闪烁或设备失联。
+> - **切勿误删 `MS USB Display`（`libusb0`）驱动**：卸载官方软件不会破坏驱动，但若使用驱动清理工具卸载了 `MI_03` 驱动，需用 **Zadig** 将 `Interface 3` 重新绑定为 **`libusb-win32`**（注意：不是 `WinUSB`）。
+> - **避免无意义极限刷帧**：仪表盘推荐 `0.5s ~ 1.0s` 刷新，动图/GIF 建议控制在 `<= 10~15 FPS`，避免长期满载占用 USB 带宽或导致小屏不必要发热。
+> - **`pythonw.exe` 无控制台坑**：后台常驻路径中禁止依赖裸 `print()`（无控制台时 `sys.stdout` 为 `None` 会抛异常退出），统一使用 `logging` 记录日志。
+
+---
+
+## 二次开发与自定义指南
+
+你可以根据自己的动手能力，按以下 4 个层次由浅入深地定制这块屏幕：
+
+### 层次 1：零代码换背景图 / 调方向（改 `config.json`）
+在同目录 `config.json` 中填入任意正方形图片路径（程序会自动叠一层半透明暗色遮罩保证数字清晰）并重启：
+```json
+{
+  "dashboard_bg_image": "D:/Pictures/my_wallpaper.png",
+  "dashboard_rotation": 0,
+  "dashboard_hot_temp": 80
+}
+```
+
+### 层次 2：换配色主题、字体与字号（改几行常量）
+打开 [al125/dashboard.py](./al125/dashboard.py)：
+- 修改顶部第 `22~34` 行的 RGB 色彩常量（例如把 `COL_ACCENT` 从金橙 `(245, 162, 24)` 改成赛博青 `(0, 229, 255)` 或 ROG 红 `(255, 42, 68)`）。
+- 修改第 `37~46` 行的字体路径以及 `ValkyrieDashboardRenderer.__init__` 中的 6 个字号（画布为 2× 超采样 `480×480`，填写物理目标字号的 2 倍）。
+- **零硬件秒级调样式**：改完后无需连屏幕、无需重启托盘，直接运行以下命令 1 秒出预览图：
+  ```powershell
+  python .\al125_auto_sleep.pyw --preview test.png
+  ```
+
+### 层次 3：重排页面布局或新增监控指标（如内存 / 网速 / 时间）
+- **调整布局**：在 `al125/dashboard.py` 中，`_build_static_base()` 负责绘制静态边框与固定标签，`render(snap)` 负责绘制动态数值与圆环，直接在 `480×480` 坐标系内修改坐标即可。
+- **新增指标**：在 `al125/sensors.py` 的 `SensorSnapshot` 中新增字段并补充采集逻辑（如需主板风扇转速，可在 `tools/sensor_helper.cs` 开启 `IsMotherboardEnabled = true` 并重新运行 `tools/setup_lhm_sensor.ps1` 编译），再在 `render(snap)` 中画出新文字即可。
+
+### 层次 4：彻底显示其他内容（图片相框 / GIF 动图 / 像素时钟 / 天气 / 股票）
+由于底层推流与上层渲染完全解耦，你有两种方式将屏幕变成通用 `240×240` 画布：
+1. **接入完整托盘与 S3 唤醒自愈**：只需把 `al125/streamer.py` 中的 `self._renderer` 替换为任意实现了 `.render(snap) -> PIL.Image` 的类（例如循环返回 GIF 帧、或绘制当前时间/天气/自定义 API 数据）。
+2. **极简 10 行脚本直接推任意 `PIL.Image`**：
+   ```python
+   import time
+   from PIL import Image
+   from al125.config import load_config
+   from al125.hid_controller import MS9132Controller
+   from al125.ms9132_display import MS9132Display
+
+   cfg = load_config()
+   ctrl = MS9132Controller(cfg)
+   disp = MS9132Display(ctrl, vid=cfg.vid, pid=cfg.pid)
+   img = Image.open("my_photo.jpg")  # 任意尺寸均可，底层自动缩放到 240×240 并转 UYVY
+
+   disp.connect()
+   try:
+       while True:
+           disp.push_image(img)      # 每帧耗时仅 ~5ms
+           time.sleep(0.5)
+   finally:
+       disp.close()                  # 安全释放，绝不触发 USB reset
+   ```
+
+---
+
+## 不会写代码？让你的 AI Agent 帮你定制
+
+本仓库根目录已内置专门写给 AI 编程助手的规范文件 **[AGENTS.md](./AGENTS.md)**（涵盖架构地图、所有防死机硬件红线与安全测试流程）。即使你完全不会写代码，也可以按以下 3 步让自己的 AI 助手（Antigravity、Cursor、Claude Code、Codex、Windsurf、Copilot 等）安全地帮你改成想要的样子：
+
+### 操作步骤
+1. 把本仓库下载/克隆到本地文件夹，并用你的 AI 编程工具打开该文件夹。
+2. 告诉 AI：**「先阅读仓库根目录的 `AGENTS.md`，严格遵守里面的 MS9132 硬件安全红线，再按我的需求修改」**。
+3. 让 AI 改完后先运行 `python .\al125_auto_sleep.pyw --preview preview.png` 把预览图发给你确认，满意后再重启托盘或运行 `tools\build_release.ps1` 打包新 exe。
+
+### 可直接复制的提示词（Prompt）模板
+
+**模板 A（推荐）：直接发一张参考图 / 主题截图，让 AI 1:1 照着画出来**
+> *(在对话框里直接拖入/上传一张你喜欢的副屏主题截图、UI 设计稿或手绘草图，然后发送以下提示词：)*
+>
+> 请先阅读本仓库的 `AGENTS.md`（严禁修改 `ms9132_display.py` 协议字节，严禁调用 `dev.reset()`）。
+> 请帮我把上传的这张参考图 **1:1 复刻**到 `al125/dashboard.py` 中（240×240 物理屏，保持 480×480 2× 超采样抗锯齿和静态底板缓存架构）：
+> 1. 先提取参考图的配色、背景氛围、卡片/边框/图标风格、排版比例，并将图里的监控指标映射到 `al125/sensors.py` 的实时数据（若参考图包含目前没有的指标如时间/内存占用，请一并在 `sensors.py` 中补齐）；
+> 2. 改完后先运行 `python .\al125_auto_sleep.pyw --preview preview.png`，同时额外渲染一张极值测试图（`100%`、`98°C`、`5600 MHz`）；
+> 3. **请你直接读取生成的预览图，并与我上传的参考图逐项对比**，确认布局还原、中文不糊、数字不重叠越界后再把效果图发给我确认；确认满意前不要擅自改动正在运行的后台服务。
+
+**模板 B：一键换主题配色 / 换风格**
+> 请先阅读本仓库的 `AGENTS.md`（严禁触碰 `ms9132_display.py` 协议字节，严禁调用 `dev.reset()`）。
+> 帮我把 `al125/dashboard.py` 改成「赛博朋克霓虹蓝紫」配色风格，保留当前 5 项监控数据，并把中央 CPU 温度字号再稍微放大一点。
+> 改完后先运行 `python .\al125_auto_sleep.pyw --preview preview.png` 并把预览图展示给我确认效果，不要擅自重启正在运行的后台进程。
+
+**模板 C：重新排版并新增内存占用 / 当前时间**
+> 请先阅读 `AGENTS.md` 并严格遵守硬件安全规范。
+> 我想重新排布 240×240 画面：顶部显示当前时间（HH:MM），中间大字显示 CPU 温度和 GPU 温度，底部显示 CPU 占用和内存占用百分比。
+> 请在 `al125/sensors.py` 中增加内存占用采集（优先用原生 Win32 `GlobalMemoryStatusEx` 零额外依赖），修改 `al125/dashboard.py` 完成 2× 超采样排版，并生成 `preview.png`（同时测一下 100% / 98°C 极值不重叠）给我看。
+
+**模板 D：改造成循环播放本地 GIF 动图（或叠加温度水印）**
+> 请先阅读 `AGENTS.md`（注意严禁 `dev.reset()` 且帧率不要超过 10 FPS）。
+> 请帮我给项目增加一个可选的 GIF 动图播放模式：在 `config.json` 中新增 `display_mode`（`"dashboard"` / `"gif"`）和 `gif_path`，当开启 `"gif"` 模式时循环裁切缩放到 240×240 播放指定 GIF（帧率限制在 10 FPS 以内），同时保留原本的托盘开关屏和 S3 唤醒自动重连功能。
 
 ## 致谢 (Acknowledgments)
 
