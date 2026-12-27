@@ -268,7 +268,7 @@ class MS9132Display:
             self.flip_h = bool(flip_h)
             self.flip_v = bool(flip_v)
 
-    def connect(self) -> None:
+    def connect(self, *, log_hid_errors: bool = True) -> None:
         """执行 HID 76 条冷启动初始化并打开 MI_03 libusb0 Bulk OUT 通道。"""
         import usb.core
         from usb.backend import libusb0
@@ -293,12 +293,19 @@ class MS9132Display:
                 raise RuntimeError("未加载到 libusb0 后端（请确认已安装官方 MS USB Display 驱动或 libusb-win32）")
 
             # 1. 先执行 MI_00 HID 冷启动初始化（76 条），顺序与实测通过的参考驱动保持一致
-            total, errors = self._hid.run_feature_sequence(
+            #    若连续 5 条写失败则提前中止并判定芯片无响应，避免继续盲发剩余指令或误判已就绪
+            attempted, errors = self._hid.run_feature_sequence(
                 self._init_seq,
                 action_label="MS9132 画面冷启动初始化",
                 tolerate_read_error=True,
+                max_consecutive_errors=5,
+                log_errors=log_hid_errors,
             )
-            logger.info("MS9132 HID 初始化完成：%d 条，写失败 %d 条", total, errors)
+            if attempted > 0 and errors >= attempted:
+                raise OSError(
+                    f"MS9132 HID 控制通道无响应（冷启动初始化写入全部失败：{errors}/{attempted}）"
+                )
+            logger.info("MS9132 HID 初始化完成：%d 条，写失败 %d 条", attempted, errors)
 
             # 2. 再打开 MI_03 Bulk 端点（注意：绝不调用 dev.reset()！）
             dev = usb.core.find(idVendor=self.vid, idProduct=self.pid, backend=backend)
@@ -376,11 +383,15 @@ class MS9132Display:
                 raise OSError(f"Bulk 帧写入不完整: {written}/{len(frame)} 字节")
 
             if not self._first_frame_done:
-                self._hid.run_feature_sequence(
+                post_attempted, post_errors = self._hid.run_feature_sequence(
                     POST_FRAME_SEQUENCE,
                     action_label="MS9132 首帧解冻与开输出",
                     tolerate_read_error=True,
                 )
+                if post_attempted > 0 and post_errors >= post_attempted:
+                    raise OSError(
+                        f"MS9132 首帧解冻 HID 指令全部写入失败（{post_errors}/{post_attempted}）"
+                    )
                 self._first_frame_done = True
             elif self._frame_index > 0 and self._frame_index % COMMIT_EVERY == 0:
                 self._hid.run_feature_sequence(

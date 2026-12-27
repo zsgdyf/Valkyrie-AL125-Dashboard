@@ -89,6 +89,7 @@ class DashboardStreamer:
         self._enabled = bool(cfg.dashboard_enabled)
         self._paused = False
         self._force_reconnect = False
+        self._reset_backoff = False
         self._resume_not_before = 0.0
         self._status = StreamerStatus(enabled=self._enabled)
 
@@ -167,6 +168,7 @@ class DashboardStreamer:
                 self._paused = False
                 self._status.paused = False
                 self._force_reconnect = True
+                self._reset_backoff = True
             else:
                 self._status.streaming = False
         if not enabled:
@@ -194,6 +196,7 @@ class DashboardStreamer:
             self._status.paused = False
             if force_reconnect:
                 self._force_reconnect = True
+            self._reset_backoff = True
             self._resume_not_before = time.monotonic() + max(0.0, float(delay_sec))
         self._wake_event.set()
         logger.info("已请求恢复仪表盘推流（原因：%s，延迟=%.1fs，强制重连=%s）", reason, delay_sec, force_reconnect)
@@ -281,6 +284,7 @@ class DashboardStreamer:
             self._paused = False
             self._status.paused = False
             self._force_reconnect = True
+            self._reset_backoff = True
             self._resume_not_before = 0.0
         self._wake_event.set()
         self._notify()
@@ -292,8 +296,54 @@ class DashboardStreamer:
         self._wake_event.clear()
 
     def _loop(self) -> None:
-        retry_backoff = 1.5
+        initial_backoff = 1.5
+        max_backoff = 30.0
+        retry_backoff = initial_backoff
+        consecutive_failures = 0
+        last_error_key = ""
         last_notify_ts = 0.0
+
+        def _handle_failure(stage_label: str, exc: Exception) -> None:
+            nonlocal retry_backoff, consecutive_failures, last_error_key
+            err_msg = str(exc)
+            err_key = f"{stage_label}:{err_msg}"
+            if err_key != last_error_key:
+                last_error_key = err_key
+                consecutive_failures = 1
+            else:
+                consecutive_failures += 1
+
+            # 释放用户态句柄（绝不调用 USB reset）并同步托盘离线告警状态
+            self._display.close()
+            self._ctrl.mark_disconnected(err_msg, action_label=stage_label)
+            with self._lock:
+                self._status.streaming = False
+                self._status.last_error = err_msg
+                self._force_reconnect = True
+            self._notify()
+
+            # 对持续同类故障执行日志节流，避免长时间无响应时刷满轮转日志
+            if consecutive_failures <= 3:
+                logger.warning("%s（%.1fs 后重试）: %s", stage_label, retry_backoff, err_msg)
+            elif consecutive_failures % 10 == 0:
+                logger.warning(
+                    "%s已连续失败 %d 次（%.1fs 后继续后台重试；若持续黑屏请尝试重启 USB 设备或断电冷复位）: %s",
+                    stage_label,
+                    consecutive_failures,
+                    retry_backoff,
+                    err_msg,
+                )
+            else:
+                logger.debug(
+                    "%s（连续第 %d 次失败，%.1fs 后重试）: %s",
+                    stage_label,
+                    consecutive_failures,
+                    retry_backoff,
+                    err_msg,
+                )
+
+            self._wait_interruptible(retry_backoff)
+            retry_backoff = min(max_backoff, retry_backoff * 1.6)
 
         while not self._stop_event.is_set():
             with self._lock:
@@ -301,6 +351,11 @@ class DashboardStreamer:
                 paused = self._paused
                 force_reconn = self._force_reconnect
                 wait_until = self._resume_not_before
+                if self._reset_backoff:
+                    self._reset_backoff = False
+                    retry_backoff = initial_backoff
+                    consecutive_failures = 0
+                    last_error_key = ""
 
             if not enabled or paused:
                 if self._display.is_connected:
@@ -318,19 +373,10 @@ class DashboardStreamer:
                 with self._lock:
                     self._force_reconnect = False
                 try:
-                    self._display.connect()
-                    retry_backoff = 1.5
-                    # 同步刷新控制器的亮屏状态，让托盘图标切为绿色“亮屏”
-                    self._ctrl.mark_screen_on("仪表盘冷启动推流")
+                    # 连续多次失败后静默 HID 单条明细，防止日志刷屏
+                    self._display.connect(log_hid_errors=(consecutive_failures < 3))
                 except Exception as exc:
-                    err_msg = str(exc)
-                    logger.warning("MS9132 推流连接失败（%.1fs 后重试）: %s", retry_backoff, err_msg)
-                    with self._lock:
-                        self._status.streaming = False
-                        self._status.last_error = err_msg
-                    self._notify()
-                    self._wait_interruptible(retry_backoff)
-                    retry_backoff = min(10.0, retry_backoff * 1.6)
+                    _handle_failure("MS9132 推流连接失败", exc)
                     continue
 
             # 采集实时传感器并渲染推送一帧
@@ -342,6 +388,15 @@ class DashboardStreamer:
                 dt = self._display.push_image(img, timeout_ms=2000)
 
                 was_streaming = self._status.streaming
+                if consecutive_failures > 0:
+                    logger.info("MS9132 推流已恢复正常（此前连续失败 %d 次）", consecutive_failures)
+                # 仅在真正成功推完一帧后重置指数退避并标记托盘为绿色亮屏
+                retry_backoff = initial_backoff
+                consecutive_failures = 0
+                last_error_key = ""
+                if not was_streaming:
+                    self._ctrl.mark_screen_on("仪表盘冷启动推流")
+
                 with self._lock:
                     self._status.streaming = True
                     self._status.frames_sent += 1
@@ -354,15 +409,7 @@ class DashboardStreamer:
                     last_notify_ts = time.monotonic()
                     self._notify()
             except Exception as exc:
-                logger.warning("推流帧发送异常，准备安全重连: %s", exc)
-                self._display.close()
-                with self._lock:
-                    self._status.streaming = False
-                    self._status.last_error = str(exc)
-                    self._force_reconnect = True
-                self._notify()
-                self._wait_interruptible(retry_backoff)
-                retry_backoff = min(10.0, retry_backoff * 1.5)
+                _handle_failure("推流帧发送异常，准备安全重连", exc)
                 continue
 
             elapsed = time.perf_counter() - t_start

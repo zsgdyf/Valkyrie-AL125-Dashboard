@@ -182,6 +182,22 @@ class MS9132Controller:
             self._state.last_update_ts = time.time()
         self._notify_state_change()
 
+    def mark_disconnected(self, error_msg: str, action_label: str | None = None) -> None:
+        """由外部推流通道检测到设备无响应或断联时同步标记未连接。"""
+        with self._lock:
+            changed = (
+                self._state.connected
+                or self._state.last_error != error_msg
+                or (action_label is not None and self._state.last_action != action_label)
+            )
+            self._state.connected = False
+            if action_label:
+                self._state.last_action = action_label
+            self._state.last_error = error_msg
+            self._state.last_update_ts = time.time()
+        if changed:
+            self._notify_state_change()
+
     def send_commands(self, cmds: Iterable[bytes], action_label: str = "HID 控制") -> bool:
         """向 MS9132 控制通道发送一组 8 字节载荷，失败时自动重新枚举并重试。"""
         cmd_list = [bytes(c) for c in cmds]
@@ -297,10 +313,16 @@ class MS9132Controller:
         sequence: Iterable[tuple[bytes, bool]],
         action_label: str = "HID 序列",
         tolerate_read_error: bool = True,
+        max_consecutive_errors: int = 0,
+        log_errors: bool = True,
     ) -> tuple[int, int]:
         """在单次打开的 MI_00 会话中批量执行 `(payload8, need_read)` 序列。
 
-        返回 `(总条数, 写失败条数)`；未找到设备时抛出 RuntimeError。
+        参数:
+            max_consecutive_errors: 连续写失败达到该阈值时提前中止剩余指令（0 表示不提前中止）。
+            log_errors: 是否以 WARNING 级别记录单条指令写失败明细（节流重连时可关闭以防刷屏）。
+
+        返回 `(实际尝试条数, 写失败条数)`；未找到设备时抛出 RuntimeError。
         """
         items = [(bytes(p[:8]), bool(need_read)) for p, need_read in sequence]
         if not items:
@@ -319,10 +341,14 @@ class MS9132Controller:
             path_raw = target["path"]
             path_str = path_raw.decode("utf-8", errors="ignore") if isinstance(path_raw, bytes) else str(path_raw)
             dev = hid.device()
+            attempted = 0
+            succeeded = 0
             errors = 0
+            consecutive_errors = 0
             try:
                 dev.open_path(path_raw)
                 for payload, need_read in items:
+                    attempted += 1
                     report = bytes([REPORT_ID]) + payload.ljust(8, b"\x00")[:8]
                     try:
                         written = dev.send_feature_report(report)
@@ -334,22 +360,39 @@ class MS9132Controller:
                             except Exception as read_exc:
                                 if not tolerate_read_error:
                                     raise read_exc
+                        succeeded += 1
+                        consecutive_errors = 0
                     except Exception as exc:
                         errors += 1
-                        if errors <= 3:
+                        consecutive_errors += 1
+                        if log_errors and errors <= 3:
                             logger.warning(
                                 "[%s] 命令 %s 执行失败: %s",
                                 action_label,
                                 payload[:3].hex(" ").upper(),
                                 exc,
                             )
+                        if max_consecutive_errors > 0 and consecutive_errors >= max_consecutive_errors:
+                            if log_errors:
+                                logger.warning(
+                                    "[%s] 连续 %d 条写失败，提前中止剩余 %d 条指令",
+                                    action_label,
+                                    consecutive_errors,
+                                    len(items) - attempted,
+                                )
+                            break
 
-                self._state.connected = True
                 self._state.device_path = path_str
                 self._state.product_name = (target.get("product_string") or "").strip()
                 self._state.serial_number = (target.get("serial_number") or "").strip()
                 self._state.last_action = action_label
-                self._state.last_error = "" if errors == 0 else f"{action_label} 失败 {errors} 条"
+                if succeeded == 0:
+                    # 全部写入失败说明固件/HID 通道无响应，不可标记为已连接
+                    self._state.connected = False
+                    self._state.last_error = f"{action_label} 全部写失败 ({errors}/{attempted})"
+                else:
+                    self._state.connected = True
+                    self._state.last_error = "" if errors == 0 else f"{action_label} 失败 {errors} 条"
                 self._state.last_update_ts = time.time()
             finally:
                 try:
@@ -358,7 +401,7 @@ class MS9132Controller:
                     pass
 
         self._notify_state_change()
-        return len(items), errors
+        return attempted, errors
 
     def screen_off(self, reason: str = "手动关屏") -> bool:
         """关闭视频输出并执行主控软断电（若有配置则追加 B6 GPIO 熄屏写入）。"""

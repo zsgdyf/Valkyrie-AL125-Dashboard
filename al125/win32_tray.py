@@ -566,12 +566,20 @@ class TrayWatcherApp:
         if self._hwnd:
             user32.PostMessageW(self._hwnd, WM_APP_REFRESH_TRAY, 0, 0)
 
+    def _probe_and_maybe_reconnect(self) -> None:
+        """USB 设备变动后重新探测，若设备重新上线且推流处于等待状态则立即唤醒重连。"""
+        state = self._ctrl.probe_device()
+        stream_st = self._streamer.status
+        if state.connected and stream_st.enabled and not stream_st.paused and not stream_st.streaming:
+            logger.info("检测到 MS9132 设备重新上线，立即唤醒仪表盘重连")
+            self._streamer.request_reconnect()
+
     def _schedule_device_probe(self, delay_sec: float = 1.0) -> None:
         """对高频 WM_DEVICECHANGE 做防抖合并后再探测设备。"""
         with self._device_change_lock:
             if self._device_change_timer is not None:
                 self._device_change_timer.cancel()
-            timer = threading.Timer(delay_sec, self._ctrl.probe_device)
+            timer = threading.Timer(delay_sec, self._probe_and_maybe_reconnect)
             timer.daemon = True
             self._device_change_timer = timer
             timer.start()
